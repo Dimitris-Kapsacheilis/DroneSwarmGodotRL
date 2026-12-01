@@ -1,3 +1,8 @@
 {
+<<<<<<< Updated upstream
     "godotTools.editorPath.godot4": "/home/jimycool/Godot.x86_64"
+=======
+    "godotTools.editorPath.godot4": "c:\\Users\\Administrator\\Documents\\godot.exe",
+    "python-envs.defaultEnvManager": "ms-python.python:venv"
+>>>>>>> Stashed changes
 }
