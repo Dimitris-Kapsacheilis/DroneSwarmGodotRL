@@ -7,8 +7,8 @@ class_name OctoMapReceiver
 
 @export var voxel_color: Color = Color(0.25, 0.75, 1.0)
 
-@export_range(1, 1000000)
-var max_voxels_to_render: int = 200000
+@export_range(0, 1000000)
+var max_voxels_to_render: int = 0
 
 @export var camera_distance_multiplier: float = 1.8
 @export var camera_height_ratio: float = 0.8
@@ -24,6 +24,7 @@ var multimesh_instance: MultiMeshInstance3D
 var multimesh: MultiMesh
 
 var camera_initialized := false
+var has_complete_map := false
 var current_map_bounds := AABB()
 var current_voxel_resolution: float = 1.0
 
@@ -63,49 +64,11 @@ func _create_voxel_renderer() -> void:
 	add_child(multimesh_instance)
 
 
-var debug_packets := 0
-
 func _process(_delta: float) -> void:
-
 	while udp.get_available_packet_count() > 0:
-
-		var packet := udp.get_packet()
-		var json_text := packet.get_string_from_utf8()
-
-		debug_packets += 1
-
-		if debug_packets <= 5:
-			print("[OctoMapReceiver] Raw packet: ", json_text)
-
-		var data = JSON.parse_string(json_text)
-
-		if data == null:
-			print("[OctoMapReceiver] JSON parsing failed")
-			continue
-
-		if not data is Dictionary:
-			print("[OctoMapReceiver] JSON is not a Dictionary")
-			continue
-
-		if debug_packets <= 5:
-			print("[OctoMapReceiver] Packet type: ", data.get("type", "MISSING"))
-			print("[OctoMapReceiver] Keys: ", data.keys())
-
-		if data.get("type", "") != "octomap_chunk":
-			print("[OctoMapReceiver] Unexpected packet type")
-			continue
-
-		_consume_chunk(data)
-
-# ROS ENU: X East, Y North, Z Up.
-# Godot: X right, Y up, Z forward.
-func ros_to_godot(p: Vector3) -> Vector3:
-
-	return Vector3(
-		p.x,
-		p.z,
-		-p.y
-	)
+		var data = JSON.parse_string(udp.get_packet().get_string_from_utf8())
+		if data is Dictionary and data.get("type") == "octomap_chunk" and data.get("frame_id") == "map":
+			_consume_chunk(data)
 
 
 func _consume_chunk(data: Dictionary) -> void:
@@ -113,10 +76,8 @@ func _consume_chunk(data: Dictionary) -> void:
 	var map_id := int(data.get("map_id", -1))
 	var chunk := int(data.get("chunk", -1))
 	var chunks := int(data.get("chunks", 0))
-	if chunk == 0:
-		current_voxel_resolution = float(data.get("resolution", 1.0))
-
-	if map_id < 0 or chunk < 0 or chunks <= 0:
+	var resolution := float(data.get("resolution", 0.0))
+	if map_id < 0 or chunk < 0 or chunk >= chunks or not is_finite(resolution) or resolution <= 0.0:
 		return
 
 	if map_id < active_map_id:
@@ -126,9 +87,10 @@ func _consume_chunk(data: Dictionary) -> void:
 
 		active_map_id = map_id
 		expected_chunks = chunks
+		current_voxel_resolution = resolution
 		received_chunks.clear()
 
-	if chunks != expected_chunks:
+	if chunks != expected_chunks or resolution != current_voxel_resolution:
 		return
 
 	if received_chunks.has(chunk):
@@ -148,12 +110,6 @@ func _render_complete_map() -> void:
 
 	var voxels: Array[Dictionary] = []
 
-	# The C++ bridge sends resolution separately.
-	var voxel_size: float = current_voxel_resolution
-
-	# Get resolution from the received map data.
-	# All chunks belonging to this map use the same resolution.
-	# We store it when receiving the first chunk.
 	for chunk_index in range(expected_chunks):
 
 		if not received_chunks.has(chunk_index):
@@ -166,27 +122,17 @@ func _render_complete_map() -> void:
 			if not row is Array or row.size() < 3:
 				continue
 
-			if voxels.size() >= max_voxels_to_render:
+			if max_voxels_to_render > 0 and voxels.size() >= max_voxels_to_render:
 				break
 
-			var ros_position := Vector3(
-				float(row[0]),
-				float(row[1]),
-				float(row[2])
-			)
-
-			var godot_position := ros_to_godot(ros_position)
-
-			voxels.append({
-				"position": godot_position,
-				"size": voxel_size
-			})
-
-	if voxels.is_empty():
-		print("[OctoMapReceiver] No valid voxels found.")
-		return
+			# Map NED (north, east, down) to Godot (east, up, south).
+			var position := Vector3(float(row[1]), -float(row[2]), -float(row[0]))
+			var size := float(row[3]) if row.size() >= 4 else current_voxel_resolution
+			if position.is_finite() and is_finite(size) and size > 0.0:
+				voxels.append({"position": position, "size": size})
 
 	_render_voxels(voxels)
+	has_complete_map = true
 
 	if not camera_initialized:
 		_frame_camera()

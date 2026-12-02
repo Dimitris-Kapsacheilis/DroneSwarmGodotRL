@@ -1,17 +1,13 @@
 extends Node
 class_name WaypointManager
 
-enum MissionState {
-	IDLE,
-	WAITING_FOR_MAP,
-	SENDING_WAYPOINT,
-	WAITING_FOR_ARRIVAL,
-	COMPLETED
-}
+enum MissionState { IDLE, WAITING_FOR_MAP, SENDING_WAYPOINT, WAITING_FOR_ARRIVAL, COMPLETED }
 
 @export var waypoint_sender: WaypointSender
 @export var octomap_receiver: OctoMapReceiver
-
+@export var drone: Node3D
+@export var arrival_radius_m := 0.5
+@export var waypoint_timeout_seconds := 65.0
 @export var waypoints: Array[Vector3] = [
 	Vector3(5.0, 5.0, 0.0),
 	Vector3(10.0, 5.0, 0.0),
@@ -19,88 +15,58 @@ enum MissionState {
 ]
 
 var state := MissionState.IDLE
-
 var current_waypoint_index := 0
+var arrival_deadline_msec := 0
+
+
+func _ready() -> void:
+	if waypoint_sender != null:
+		waypoint_sender.position_received.connect(_on_position_received)
 
 
 func start_mission() -> void:
-	print("[WaypointManager] start_mission() called")
-	print("[WaypointManager] State after starting: ", state)
-	print("[WaypointManager] Waypoints available: ", waypoints.size())
-	if waypoint_sender == null:
-		push_error("WaypointSender is not assigned.")
+	if state != MissionState.IDLE and state != MissionState.COMPLETED:
 		return
-
-	if octomap_receiver == null:
-		push_error("OctoMapReceiver is not assigned.")
-		return
-
-	if waypoints.is_empty():
-		push_error("No waypoints configured.")
+	if waypoint_sender == null or octomap_receiver == null or waypoints.is_empty():
+		push_error("[WaypointManager] Assign a sender, map receiver, and waypoints.")
 		return
 
 	current_waypoint_index = 0
-
 	state = MissionState.WAITING_FOR_MAP
+	print("[WaypointManager] Waiting for a complete OctoMap and AirSim controller")
 
-	print("Mission started.")
 
 func _process(_delta: float) -> void:
-
 	match state:
-
 		MissionState.WAITING_FOR_MAP:
-
-			var bounds: AABB = octomap_receiver.get_map_bounds()
-
-			print("[WaypointManager] Waiting for map. Bounds size: ", bounds.size)
-
-			if bounds.size.length() > 0.001:
-
-				print("[WaypointManager] Map ready!")
+			if octomap_receiver.has_complete_map and waypoint_sender.controller_ready:
 				state = MissionState.SENDING_WAYPOINT
-
 		MissionState.SENDING_WAYPOINT:
+			var target := waypoints[current_waypoint_index]
+			if not waypoint_sender.send_waypoint(target):
+				state = MissionState.IDLE
+				push_error("[WaypointManager] UDP send failed")
+				return
+			arrival_deadline_msec = Time.get_ticks_msec() + int(waypoint_timeout_seconds * 1000)
+			state = MissionState.WAITING_FOR_ARRIVAL
+			print("[WaypointManager] Sent waypoint ", current_waypoint_index, " at ", target)
+		MissionState.WAITING_FOR_ARRIVAL:
+			if Time.get_ticks_msec() >= arrival_deadline_msec:
+				state = MissionState.IDLE
+				push_error("[WaypointManager] Timed out waiting for AirSim to reach the waypoint")
 
-			_send_current_waypoint()
 
-func _send_current_waypoint() -> void:
-	print("[WaypointManager] _send_current_waypoint() called")
-
-	print("[WaypointManager] Current index: ", current_waypoint_index)
-	print("[WaypointManager] Total waypoints: ", waypoints.size())
-
-	if current_waypoint_index >= waypoints.size():
-		state = MissionState.COMPLETED
-		print("[WaypointManager] Mission completed.")
-		return
-
-	var target: Vector3 = waypoints[current_waypoint_index]
-
-	print("[WaypointManager] Target: ", target)
-	print("[WaypointManager] Calling waypoint sender...")
-
-	waypoint_sender.send_waypoint(target)
-
-	print("[WaypointManager] Waypoint sender called")
-
-	state = MissionState.WAITING_FOR_ARRIVAL
-	print("[WaypointManager] Waiting for drone to reach waypoint ", current_waypoint_index)
-# Call this only after receiving actual drone-position feedback
-# and verifying that the drone reached the target.
-func notify_waypoint_reached() -> void:
-
+func _on_position_received(position: Vector3) -> void:
+	if drone != null:
+		drone.global_position = position
 	if state != MissionState.WAITING_FOR_ARRIVAL:
+		return
+	if position.distance_to(waypoints[current_waypoint_index]) > arrival_radius_m:
 		return
 
 	current_waypoint_index += 1
-
-	if current_waypoint_index >= waypoints.size():
-
+	if current_waypoint_index == waypoints.size():
 		state = MissionState.COMPLETED
-
-		print("All waypoints reached.")
-
+		print("[WaypointManager] All waypoints reached")
 	else:
-
 		state = MissionState.SENDING_WAYPOINT
