@@ -7,6 +7,7 @@ enum ControlModes { HUMAN, TRAINING, ONNX_INFERENCE }
 @export_range(1, 10, 1, "or_greater") var action_repeat := 8
 @export_range(0, 10, 0.1, "or_greater") var speed_up := 1.0
 @export var onnx_model_path := ""
+@export var shared_episode := false
 
 # Onnx model stored for each requested path
 var onnx_models: Dictionary
@@ -41,7 +42,6 @@ var current_demo_trajectory: Array
 var need_to_send_obs = false
 var args = null
 var initialized = false
-var just_reset = false
 var onnx_model = null
 var n_action_steps = 0
 
@@ -51,11 +51,7 @@ var _obs_space_training: Array[Dictionary] = []
 
 # Called when the node enters the scene tree for the first time.
 func _ready():
-	await get_tree().root.ready
-	get_tree().set_pause(true)
-	_initialize()
-	await get_tree().create_timer(1.0).timeout
-	get_tree().set_pause(false)
+	_initialize.call_deferred()
 
 
 func _initialize():
@@ -73,12 +69,12 @@ func _initialize():
 
 	_set_heuristic("human", all_agents)
 
+	_set_seed()
+	_set_action_repeat()
 	_initialize_training_agents()
 	_initialize_inference_agents()
 	_initialize_demo_recording()
 
-	_set_seed()
-	_set_action_repeat()
 	initialized = true
 
 
@@ -190,32 +186,33 @@ func _training_process():
 	if connected:
 		get_tree().set_pause(true)
 
-		if just_reset:
-			just_reset = false
-			var obs = _get_obs_from_agents(agents_training)
-
-			var reply = {"type": "reset", "obs": obs}
-			_send_dict_as_json_message(reply)
-			# this should go straight to getting the action and setting it checked the agent, no need to perform one phyics tick
-			get_tree().set_pause(false)
-			return
-
 		if need_to_send_obs:
 			need_to_send_obs = false
+			var obs = _get_obs_from_agents(agents_training)
 			var reward = _get_reward_from_agents()
 			var done = _get_done_from_agents()
-			#_reset_agents_if_done() # this ensures the new observation is from the next env instance : NEEDS REFACTOR
+			var info: Array[Dictionary] = []
+			for i in range(agents_training.size()):
+				var agent = agents_training[i]
+				var agent_info: Dictionary = {}
+				if done[i]:
+					if agent.has_method("get_terminal_info"):
+						agent_info = agent.get_terminal_info()
+					agent_info["terminal_observation"] = obs[i]
+				info.append(agent_info)
+			if done.has(true):
+				_reset_finished_agents(agents_training, done)
+				obs = _get_obs_from_agents(agents_training)
 
-			var obs = _get_obs_from_agents(agents_training)
-
-			var reply = {"type": "step", "obs": obs, "reward": reward, "done": done}
+			var reply = {"type": "step", "obs": obs, "reward": reward, "done": done, "info": info}
 			_send_dict_as_json_message(reply)
 
-		var handled = handle_message()
+		handle_message()
 
 
 func _inference_process():
 	if agents_inference.size() > 0:
+		_reset_finished_agents(agents_inference, _get_done_from_agents(agents_inference))
 		var obs: Array = _get_obs_from_agents(agents_inference)
 		var actions = []
 
@@ -230,7 +227,6 @@ func _inference_process():
 			actions.append(action_dict)
 
 		_set_agent_actions(actions, agents_inference)
-		_reset_agents_if_done(agents_inference)
 		get_tree().set_pause(false)
 
 
@@ -405,28 +401,27 @@ func _send_env_info():
 
 
 func connect_to_server():
-	print("Waiting for one second to allow server to start")
-	OS.delay_msec(1000)
-	print("trying to connect to server")
-	stream = StreamPeerTCP.new()
-
-	# "localhost" was not working on windows VM, had to use the IP
-	var ip = "127.0.0.1"
-	var port = _get_port()
-	var connect = stream.connect_to_host(ip, port)
-	stream.set_no_delay(true)  # TODO check if this improves performance or not
-	stream.poll()
-	# Fetch the status until it is either connected (2) or failed to connect (3)
-	while stream.get_status() < 2:
-		stream.poll()
-	return stream.get_status() == 2
+	var deadline := Time.get_ticks_msec() + 2000
+	while Time.get_ticks_msec() < deadline:
+		stream = StreamPeerTCP.new()
+		if stream.connect_to_host("127.0.0.1", _get_port()) == OK:
+			while Time.get_ticks_msec() < deadline:
+				stream.poll()
+				var status := stream.get_status()
+				if status == StreamPeerTCP.STATUS_CONNECTED:
+					stream.set_no_delay(true)
+					return true
+				if status != StreamPeerTCP.STATUS_CONNECTING:
+					break
+				OS.delay_msec(5)
+		OS.delay_msec(50)
+	return false
 
 
 func _get_args():
 	print("getting command line arguments")
 	var arguments = {}
-	for argument in OS.get_cmdline_args():
-		print(argument)
+	for argument in OS.get_cmdline_args() + OS.get_cmdline_user_args():
 		if argument.find("=") > -1:
 			var key_value = argument.split("=")
 			arguments[key_value[0].lstrip("--")] = key_value[1]
@@ -439,8 +434,7 @@ func _get_args():
 
 
 func _get_speedup():
-	print(args)
-	return args.get("speedup", str(speed_up)).to_float()
+	return maxf(args.get("speedup", str(speed_up)).to_float(), 1.0)
 
 
 func _get_port():
@@ -450,10 +444,13 @@ func _get_port():
 func _set_seed():
 	var _seed = args.get("env_seed", DEFAULT_SEED).to_int()
 	seed(_seed)
+	var scene := get_parent()
+	if scene.has_method("set_training_seed"):
+		scene.set_training_seed(_seed)
 
 
 func _set_action_repeat():
-	action_repeat = args.get("action_repeat", str(action_repeat)).to_int()
+	action_repeat = maxi(args.get("action_repeat", str(action_repeat)).to_int(), 1)
 
 
 func disconnect_from_server():
@@ -461,46 +458,32 @@ func disconnect_from_server():
 
 
 func handle_message() -> bool:
-	# get json message: reset, step, close
-	var message = _get_dict_json_message()
-	if message["type"] == "close":
-		print("received close message, closing game")
-		get_tree().quit()
-		get_tree().set_pause(false)
-		return true
+	while true:
+		var message = _get_dict_json_message()
+		if not message is Dictionary:
+			get_tree().quit()
+			return false
 
-	if message["type"] == "reset":
-		print("resetting all agents")
-		_reset_agents()
-		just_reset = true
-		get_tree().set_pause(false)
-		#print("resetting forcing draw")
-#        RenderingServer.force_draw()
-#        var obs = _get_obs_from_agents()
-#        print("obs ", obs)
-#        var reply = {
-#            "type": "reset",
-#            "obs": obs
-#        }
-#        _send_dict_as_json_message(reply)
-		return true
-
-	if message["type"] == "call":
-		var method = message["method"]
-		var returns = _call_method_on_agents(method)
-		var reply = {"type": "call", "returns": returns}
-		print("calling method from Python")
-		_send_dict_as_json_message(reply)
-		return handle_message()
-
-	if message["type"] == "action":
-		var action = message["action"]
-		_set_agent_actions(action, agents_training)
-		need_to_send_obs = true
-		get_tree().set_pause(false)
-		return true
-
-	print("message was not handled")
+		match message.get("type"):
+			"close":
+				get_tree().quit()
+				return true
+			"reset":
+				_reset_agents(agents_training)
+				var obs = _get_obs_from_agents(agents_training)
+				_send_dict_as_json_message({"type": "reset", "obs": obs})
+			"call":
+				var returns = _call_method_on_agents(message["method"])
+				_send_dict_as_json_message({"type": "call", "returns": returns})
+			"action":
+				_set_agent_actions(message["action"], agents_training)
+				need_to_send_obs = true
+				get_tree().set_pause(false)
+				return true
+			_:
+				push_error("Unhandled training message: %s" % message.get("type"))
+				get_tree().quit(1)
+				return false
 	return false
 
 
@@ -512,16 +495,19 @@ func _call_method_on_agents(method):
 	return returns
 
 
+func _reset_finished_agents(agents: Array, dones: Array):
+	for i in range(agents.size()):
+		if dones[i]:
+			agents[i].reset()
+
+
 func _reset_agents_if_done(agents = all_agents):
-	for agent in agents:
-		if agent.get_done():
-			agent.set_done_false()
+	_reset_finished_agents(agents, _get_done_from_agents(agents))
 
 
 func _reset_agents(agents = all_agents):
 	for agent in agents:
-		agent.needs_reset = true
-		#agent.reset()
+		agent.reset()
 
 
 func _get_obs_from_agents(agents: Array = all_agents):
@@ -542,10 +528,9 @@ func _get_reward_from_agents(agents: Array = agents_training):
 func _get_done_from_agents(agents: Array = agents_training):
 	var dones = []
 	for agent in agents:
-		var done = agent.get_done()
-		if done:
-			agent.set_done_false()
-		dones.append(done)
+		dones.append(agent.get_done())
+	if shared_episode and dones.has(true):
+		dones.fill(true)
 	return dones
 
 

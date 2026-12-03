@@ -17,7 +17,6 @@ var current_leader: Drone = null
 @export var min_drone_spawn_distance: float = 3.5 # Minimum meters between drone spawn spots
 
 var drones: Array[Drone] = []
-var _last_reset_frame: int = -1
 var swarm_failed: bool = false
 var last_failure_reason: String = ""
 
@@ -45,14 +44,8 @@ func _ready() -> void:
 
 		add_child(drone)
 		drones.append(drone)
-		if drones.size() > 0:
-			current_leader = drones[0]
-			
-	var sync_node = get_tree().current_scene.get_node_or_null("Sync")
-	if is_instance_valid(sync_node) and "agents" in sync_node:
-		sync_node.agents = get_tree().get_nodes_in_group("AGENT")
-
-	reset_environment()
+	if not drones.is_empty():
+		current_leader = drones[0]
 
 func trigger_swarm_failure(reason: String = "", agent_actions: int = -1) -> void:
 	if not swarm_failed:
@@ -75,10 +68,6 @@ func trigger_swarm_failure(reason: String = "", agent_actions: int = -1) -> void
 		swarm_failed = true
 
 func reset_environment() -> void:
-	var current_frame = Engine.get_physics_frames()
-	if _last_reset_frame == current_frame:
-		return
-	_last_reset_frame = current_frame
 	swarm_failed = false
 	last_failure_reason = ""
 
@@ -102,21 +91,19 @@ func reset_environment() -> void:
 
 	# 4. Respawn drones
 	reset_swarm_pos()
+	var coordinator := get_node_or_null("../TrajectoryCoordinator")
+	if coordinator:
+		coordinator.reset_episode()
 
 func reset_swarm_pos() -> void:
-	var spawn_positions = _find_clustered_free_cells(drones.size())
+	var spawn_positions := _find_spawn_positions(drones.size())
+	if spawn_positions.size() != drones.size():
+		push_error("The grid has too few free cells to spawn the swarm.")
+		return
 
 	for i in range(drones.size()):
 		var drone = drones[i]
-		drone.global_position = spawn_positions[i]
-		drone.rotation = Vector3.ZERO
-		drone.transform.basis = Basis.IDENTITY
-
-		if drone is RigidBody3D:
-			drone.linear_velocity = Vector3.ZERO
-			drone.angular_velocity = Vector3.ZERO
-		elif "velocity" in drone:
-			drone.velocity = Vector3.ZERO
+		drone.reset_flight_state(spawn_positions[i])
 
 		var nav = drone.get_node_or_null("Navigator")
 		if is_instance_valid(nav):
@@ -125,12 +112,7 @@ func reset_swarm_pos() -> void:
 			if nav.has_method("reset_rl_stats"):
 				nav.reset_rl_stats()
 
-		if drone.has_method("clear_targets"):
-			drone.clear_targets()
-# In SwarmController.gd
-
-
-func _find_clustered_free_cells(count: int) -> Array[Vector3]:
+func _find_spawn_positions(count: int) -> Array[Vector3]:
 	var result: Array[Vector3] = []
 	if not is_instance_valid(grid_manager):
 		for i in range(count):
@@ -138,55 +120,42 @@ func _find_clustered_free_cells(count: int) -> Array[Vector3]:
 		return result
 
 	var grid_size: Vector3i = grid_manager.grid_size
-	var occupied_cells: Dictionary = {}
-	var max_attempts = 500
+	if random_spawn:
+		for _attempt in range(500):
+			if result.size() == count:
+				return result
+			var coord := Vector3i(
+				rng.randi_range(1, maxi(1, grid_size.x - 2)),
+				rng.randi_range(1, maxi(1, grid_size.y - 2)),
+				rng.randi_range(1, maxi(1, grid_size.z - 2))
+			)
+			_try_spawn_cell(coord, result)
 
-	# Find well-separated free cells
-	for _attempt in range(max_attempts):
-		if result.size() >= count:
+	var candidates: Array[Vector3i] = []
+	for x in range(grid_size.x):
+		for y in range(grid_size.y):
+			for z in range(grid_size.z):
+				candidates.append(Vector3i(x, y, z))
+	if not random_spawn:
+		var origin: Vector3i = grid_manager.world_to_grid(default_spawn_position)
+		candidates.sort_custom(func(a: Vector3i, b: Vector3i) -> bool:
+			return a.distance_squared_to(origin) < b.distance_squared_to(origin)
+		)
+	for coord in candidates:
+		if result.size() == count:
 			break
-		
-		var coord = _get_random_free_cell_coord(grid_size, occupied_cells)
-		var candidate_world = grid_manager.grid_to_world(coord)
-		
-		# Ensure minimum distance from all already selected drone spawn spots
-		var too_close = false
-		for chosen_pos in result:
-			if candidate_world.distance_to(chosen_pos) < min_drone_spawn_distance:
-				too_close = true
-				break
-		
-		if not too_close:
-			occupied_cells[coord] = true
-			result.append(candidate_world)
-
-	# Fallback if map was crowded
-	while result.size() < count:
-		var fallback_coord = _get_random_free_cell_coord(grid_size, occupied_cells)
-		occupied_cells[fallback_coord] = true
-		result.append(grid_manager.grid_to_world(fallback_coord))
+		_try_spawn_cell(coord, result)
 
 	return result
-	
-func _get_random_free_cell_coord(grid_size: Vector3i, occupied_cells: Dictionary) -> Vector3i:
-	for _attempt in range(300):
-		var rx = rng.randi_range(1, grid_size.x - 2)
-		var ry = rng.randi_range(1, grid_size.y - 2)
-		var rz = rng.randi_range(1, grid_size.z - 2)
-		var coord = Vector3i(rx, ry, rz)
-		if _is_cell_free(coord, grid_size, occupied_cells):
-			return coord
-	return Vector3i(1, 1, 1)
 
-func _is_cell_free(coord: Vector3i, grid_size: Vector3i, occupied_cells: Dictionary) -> bool:
-	if not _is_in_bounds(coord, grid_size) or occupied_cells.has(coord):
-		return false
-	if is_instance_valid(grid_manager) and grid_manager.has_method("is_cell_strictly_free"):
-		return grid_manager.is_cell_strictly_free(coord)
-	return true
-
-func _is_in_bounds(coord: Vector3i, grid_size: Vector3i) -> bool:
-	return coord.x >= 0 and coord.x < grid_size.x and coord.y >= 0 and coord.y < grid_size.y and coord.z >= 0 and coord.z < grid_size.z
+func _try_spawn_cell(coord: Vector3i, positions: Array[Vector3]) -> void:
+	if not grid_manager.is_cell_strictly_free(coord):
+		return
+	var candidate: Vector3 = grid_manager.grid_to_world(coord)
+	for other in positions:
+		if candidate.distance_squared_to(other) < min_drone_spawn_distance ** 2 or candidate == other:
+			return
+	positions.append(candidate)
 
 func _physics_process(_delta: float) -> void:
 	if is_rl_training:

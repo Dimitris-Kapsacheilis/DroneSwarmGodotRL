@@ -378,11 +378,7 @@ func reset_grid() -> void:
 
 
 func _update_total_traversable_count() -> void:
-	var blocked_count := 0
-
-	for coord in obstacle_cells:
-		if not blocked_cells.has(coord):
-			blocked_count += 1
+	var blocked_count := obstacle_cells.size()
 
 	for coord in blocked_cells:
 		if not obstacle_cells.has(coord):

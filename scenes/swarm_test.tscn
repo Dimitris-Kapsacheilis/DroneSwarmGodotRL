@@ -58,6 +58,7 @@ script = ExtResource("1_vuxhg")
 [node name="Sync" type="Node" parent="."]
 script = ExtResource("1_wjrew")
 action_repeat = 1
+shared_episode = true
 
 [node name="SpeedUp" type="Node" parent="."]
 process_mode = 4

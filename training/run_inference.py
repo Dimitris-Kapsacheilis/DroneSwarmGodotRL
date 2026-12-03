@@ -5,9 +5,9 @@ import numpy as np
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env.vec_monitor import VecMonitor
 from stable_baselines3.common.vec_env.vec_normalize import VecNormalize
-from stable_baselines3.common.utils import check_shape_equal
 
 from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
+from train_sb3 import EpisodeMetrics
 
 
 def parse_args():
@@ -77,7 +77,7 @@ def main():
         speedup=args.speedup,
     )
 
-    env = VecMonitor(raw_env)
+    env = VecMonitor(EpisodeMetrics(raw_env))
 
     print("[2/3] Configuring Normalization Wrapper...")
     env = load_vec_normalize_safely(env, model_zip)
@@ -112,7 +112,8 @@ def main():
             if is_done or step_count >= args.max_episode_steps:
                 reason = "Natural Terminal State" if is_done else f"Max Steps Reached ({args.max_episode_steps})"
                 print(f"[Reset] Episode finished: {reason} at step {step_count}")
-                obs = env.reset()
+                if not is_done or "terminal_observation" not in infos[0]:
+                    obs = env.reset()
                 step_count = 0
 
             # Frame rate throttle for smooth visualization

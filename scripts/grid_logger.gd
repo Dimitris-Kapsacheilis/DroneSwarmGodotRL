@@ -16,7 +16,8 @@ func _ready() -> void:
 		_initialize_session()
 
 func _initialize_session() -> void:
-	session_id = Time.get_datetime_string_from_system().replace(":", "-").replace("T", "_")
+	var timestamp := Time.get_datetime_string_from_system().replace(":", "-").replace("T", "_")
+	session_id = "%s_%d" % [timestamp, OS.get_process_id()]
 	session_dir = "user://Grid_HeatMap/session_" + session_id + "/"
 	_create_directory_structure()
 
@@ -97,7 +98,7 @@ func save_episode_data(coverage_percent: float, unique_visited_count: int) -> vo
 		push_error("GridLogger: Failed to save CSV path: " + csv_path)
 	
 	# Save cumulative data occasionally
-	if episode_count % save_every_n_episodes == 0:
+	if save_every_n_episodes > 0 and episode_count % save_every_n_episodes == 0:
 		_save_cumulative(unique_visited_count)
 
 func _save_cumulative(unique_visited_count: int) -> void:

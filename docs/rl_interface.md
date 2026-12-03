@@ -1,100 +1,19 @@
 # RL Interface
 
-The Godot-side RL API lives in `res://scripts/rl_environment.gd` and is attached to `RL Environment` in `res://scenes/swarm_test.tscn`. Godot RL Agents integration is handled by `res://scripts/agents/drone_swarm_ai_controller.gd`.
+`scenes/swarm_test.tscn` hosts one shared episode with three per-drone AI controllers. Stable-Baselines3 treats the three controllers as vectorized agents and uses the same policy for each. Their transitions are correlated because they share one world. Use multiple exported processes for independently seeded worlds.
 
-## Episode API
+## Actions And Observations
 
-- `reset(random_seed := 0) -> Dictionary`
-  Resets drone positions, rebuilds mission state, clears coverage/fog/target memory, and returns the first step result.
-- `apply_actions(actions: Array) -> void`
-  Helper for assigning task indices directly.
-- `apply_flat_action(action_values: Array) -> void`
-  Applies the flat Godot RL Agents task-score vector from the centralized controller.
-- `step(actions: Array) -> Dictionary`
-  Applies actions and returns the current observation, reward, done flag, episode id, and elapsed time. External trainers should call this once per physics frame or after awaiting `physics_frame`.
-- `collect_step_result() -> Dictionary`
-  Reads the current environment state without changing actions.
-- `get_telemetry() -> Array[Dictionary]`
-  Returns compact per-step telemetry for reward, elapsed time, target, done state, and drone count.
-- `clear_telemetry() -> void`
-  Clears accumulated telemetry.
+- Each controller advertises `flight_waypoint`, a 60-value continuous action in `[-1, 1]`. The values encode 20 XYZ grid waypoints. The controller validates the proposed trajectory and the Navigator executes up to the configured batch size.
+- Each controller returns a 275-value `obs` vector at the default scene settings. Features include pose, velocity, shared coverage, battery, frontiers, no-fly zones, obstacles, teammates, and trajectory context.
+- Changes to waypoint horizon or feature counts can change the declared spaces and make existing checkpoints incompatible.
 
-## Action Space
+## Episode Lifecycle
 
-Godot RL Agents sees one centralized continuous action named `task_assignments`.
-Its size is:
+- A step advances the configured number of physics ticks. An in-progress trajectory keeps control of the Navigator until its current batch ends.
+- Grid coverage gives positive reward. Invalid moves, revisits, and safety events can reduce reward. Reaching the coverage target gives a completion bonus.
+- Coverage success, collision, no-fly-zone entry, battery depletion, or the action limit can end the shared episode for all three agents.
+- On termination, Sync captures terminal observations and metrics in `info` before rebuilding the shared world once. The observation returned with `done` is the starting state of the next episode.
+- Seeded launches initialize the random streams used by zones, obstacle placement, drone placement, and optional observation noise. The first explicit reset uses these seeded streams.
 
-```text
-num_drones * mission_task_count
-```
-
-For each drone, the policy outputs one score per mission task. The environment
-uses the highest-scoring task as that drone's assignment. Tasks are generated from:
-
-- Area-coverage cells.
-- Moving target-follow tasks.
-- A rally task.
-
-The drone does not learn micro-control. Once assigned, it flies with the built-in
-`Drone.go_to_waypoint()` autopilot.
-
-Direct task-index dictionaries are also accepted by the environment helper:
-
-```gdscript
-{
-	"task": 3
-}
-```
-
-## Observation Space
-
-The structured observation dictionary contains:
-
-- `mission` - Coverage, target-known, target-tracked, and task-count summary.
-- `coverage_cells` - Fog-of-war coverage cells with center, covered flag, recent visibility, blocked/no-fly flag, and assignment count.
-- `targets` - Sanitized target memory. True target positions are only exposed while visible.
-- `assignments` - Current task index per drone.
-- `drones` - One dictionary per drone with position, velocity, assignment, task waypoint, and no-fly-zone state.
-
-For Godot RL Agents training, `get_flat_observation()` returns a fixed-size
-numeric array for Stable-Baselines3. It includes:
-
-- Remaining time.
-- Coverage fraction.
-- Known target fraction.
-- Tracked target fraction.
-- No-fly-zone violation fraction.
-- Per-drone relative position, velocity, assigned-task vector, nearest no-fly-zone vector, assignment index, altitude, and violation flag.
-- Per-cell relative position, covered flag, recent visibility flag, blocked flag, and assignment count.
-- Per-target last-known/search position, known flag, memory age, tracked flag, and assignment count.
-
-## Reward
-
-The reward targets task allocation and distribution:
-
-- Bonus for newly covered area cells.
-- Dense reward for increasing total coverage.
-- Bonus for detecting hidden/moving targets.
-- Per-step reward for keeping targets tracked.
-- Penalty when known target memory goes stale.
-- Penalty for duplicate assignment concentration.
-- Penalty for excessive assignment churn.
-- Penalty for no-fly-zone and altitude violations.
-- Completion bonus when coverage is complete and all targets are tracked.
-
-It also penalizes out-of-bounds episodes.
-
-## Done Conditions
-
-An episode ends when:
-
-- Coverage is complete and all targets are tracked.
-- `episode_seconds` is exceeded.
-- Any drone moves farther than `max_distance_from_origin`.
-
-## Scene Integration
-
-`res://scenes/drone.tscn` no longer registers its own `AIController3D` child. The
-single Godot RL Agents agent is `Drone Swarm AI Controller` in
-`res://scenes/swarm_test.tscn`, matching the custom-environment pattern from
-Godot RL Agents while keeping credit assignment centralized.
+Terminal metrics include coverage percentage, success, collision types, no-fly-zone entry, and battery depletion. The PPO trainer passes them to SB3's episode monitor.

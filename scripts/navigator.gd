@@ -26,6 +26,9 @@ func _ready() -> void:
 
 	if is_instance_valid(drone):
 		last_position = drone.global_position
+		if rl_mode and drone is RigidBody3D:
+			drone.freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
+			drone.freeze = true
 
 	if not is_instance_valid(grid_manager):
 		push_error("Navigator: GridManager not found.")

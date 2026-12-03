@@ -24,7 +24,6 @@ var batch_in_progress: bool = false
 var batch_started_frame: int = -1
 
 var last_conflict_count: int = 0
-var _last_reset_frame: int = -1
 
 
 func _ready() -> void:
@@ -449,14 +448,6 @@ func _shift_active_plans() -> void:
 # =========================================================
 
 func reset_episode() -> void:
-	var current_frame := Engine.get_physics_frames()
-
-	# Multiple AIControllers may be reset during the same physics frame.
-	if _last_reset_frame == current_frame:
-		return
-
-	_last_reset_frame = current_frame
-
 	pending_plans.clear()
 	active_plans.clear()
 	position_history.clear()
@@ -464,12 +455,3 @@ func reset_episode() -> void:
 	batch_in_progress = false
 	batch_started_frame = -1
 	last_conflict_count = 0
-
-	# Let the existing SwarmController reset all drones and the environment.
-	for drone in _get_drones():
-		if "swarm_controller" in drone:
-			var controller = drone.swarm_controller
-
-			if is_instance_valid(controller) and controller.has_method("reset_environment"):
-				controller.reset_environment()
-				break

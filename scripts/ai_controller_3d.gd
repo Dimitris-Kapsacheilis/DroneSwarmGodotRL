@@ -545,7 +545,7 @@ func get_action_space() -> Dictionary:
 # ============================================================
 
 func set_action(action) -> void:
-	if done:
+	if done or needs_reset or (is_instance_valid(swarm_controller) and swarm_controller.swarm_failed):
 		return
 
 	if (
@@ -599,6 +599,8 @@ func _extract_action_values(action) -> Array[float]:
 		or raw is PackedInt64Array
 	):
 		for value in raw:
+			if (not value is float and not value is int) or not is_finite(float(value)):
+				return []
 			result.append(float(value))
 
 	return result
@@ -963,11 +965,7 @@ func get_obs() -> Dictionary:
 	var pos: Vector3 = drone.global_position
 	var vel: Vector3 = _get_drone_velocity()
 
-	var grid_limits := Vector3(
-		float(grid_manager.grid_size.x),
-		float(grid_manager.grid_size.y),
-		float(grid_manager.grid_size.z)
-	)
+	var grid_limits := Vector3(grid_manager.grid_size) * grid_manager.cell_size
 
 	var norm_pos := Vector3(
 		pos.x / maxf(grid_limits.x, 1.0),
@@ -1348,6 +1346,8 @@ func get_obs() -> Dictionary:
 
 		if _prev_frontier_dist < 0.0:
 			_prev_frontier_dist = _current_frontier_dist
+	else:
+		_current_frontier_dist = -1.0
 
 	# Keep the observation shape stable.
 	if obs.size() != expected_size:
@@ -1550,6 +1550,19 @@ func get_reward() -> float:
 		needs_reset = true
 		return reward
 
+	# All drones receive the completion bonus, including those still in transit.
+	var coverage: float = grid_manager.get_coverage_percentage()
+	if coverage >= coverage_threshold and (
+		not is_instance_valid(swarm_controller)
+		or not swarm_controller.swarm_failed
+		or swarm_controller.last_failure_reason == "Coverage Success [SUCCESS]"
+	):
+		if is_instance_valid(swarm_controller):
+			swarm_controller.trigger_swarm_failure("Coverage Success [SUCCESS]", actions_taken)
+		done = true
+		needs_reset = true
+		return completion_bonus
+
 	if _invalid_move_penalized:
 		_invalid_move_penalized = false
 		reward = -invalid_move_penalty
@@ -1724,22 +1737,6 @@ func get_reward() -> float:
 
 	reward -= team_proximity_penalty * teammate_proximity_weight
 
-	# 7. Completion.
-	var coverage: float = grid_manager.get_coverage_percentage()
-
-	if coverage >= coverage_threshold:
-		if is_instance_valid(swarm_controller):
-			swarm_controller.trigger_swarm_failure(
-				"Coverage Success [SUCCESS]",
-				actions_taken
-			)
-
-		_snapshot_terminal_stats()
-
-		reward += completion_bonus
-		done = true
-		needs_reset = true
-
 	previous_discovered_voxels = current_voxels
 
 	return reward
@@ -1753,7 +1750,7 @@ func get_done() -> bool:
 	if needs_reset:
 		return true
 
-	if actions_taken >= max_episode_steps:
+	if actions_taken >= max_episode_steps and not executing_mpc_batch and not _navigator_has_target():
 		if is_instance_valid(swarm_controller):
 			swarm_controller.trigger_swarm_failure(
 				"Max Steps Reached (%d)" % max_episode_steps,
@@ -1804,7 +1801,7 @@ func _snapshot_terminal_stats() -> void:
 	):
 		reason = str(swarm_controller.get("last_failure_reason"))
 
-	var success: bool = coverage >= coverage_threshold
+	var success: bool = coverage >= coverage_threshold and (reason.is_empty() or reason == "Coverage Success [SUCCESS]")
 
 	var swarm_obs: bool = hit_obstacle or ("Obstacle" in reason)
 	var swarm_nfz: bool = violated or ("NFZ" in reason)
@@ -1821,13 +1818,23 @@ func _snapshot_terminal_stats() -> void:
 	]
 
 
+func get_terminal_info() -> Dictionary:
+	_snapshot_terminal_stats()
+	return {
+		"coverage_pct": _terminal_snapshot[0],
+		"is_success": _terminal_snapshot[1] > 0.0,
+		"hit_obstacle": _terminal_snapshot[2] > 0.0,
+		"hit_nfz": _terminal_snapshot[3] > 0.0,
+		"hit_teammate": _terminal_snapshot[4] > 0.0,
+		"battery_depleted": _terminal_snapshot[5] > 0.0,
+	}
+
+
 # ============================================================
 # RESET
 # ============================================================
 
 func reset() -> void:
-	_snapshot_terminal_stats()
-
 	super.reset()
 
 	needs_reset = false

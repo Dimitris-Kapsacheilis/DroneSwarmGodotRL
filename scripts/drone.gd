@@ -49,7 +49,6 @@ func _ready() -> void:
 	
 	if DisplayServer.get_name() != "headless":
 		_apply_color()
-	randomize()
 	reset_battery()
 	add_to_group("drones")
 	

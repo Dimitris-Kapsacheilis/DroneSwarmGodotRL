@@ -249,18 +249,15 @@ func _find_nfz_recursive(node: Node, found: Array) -> void:
 		_find_nfz_recursive(child, found)
 
 func reset_obstacles() -> void:
-	for obs in placed_obstacles:
-		if is_instance_valid(obs):
-			obs.remove_from_group("obstacles")
-			obs.queue_free()
 	placed_obstacles.clear()
 
 	var current_obstacles = get_tree().get_nodes_in_group("obstacles")
 	for obs in current_obstacles:
 		obs.remove_from_group("obstacles")
 		obs.queue_free()
+		if obs.get_parent():
+			obs.get_parent().remove_child(obs)
 
-	rng.randomize()
 	spawn_all_obstacles()
 
 func setup_obstacle_collision(obstacle: Node3D) -> void:

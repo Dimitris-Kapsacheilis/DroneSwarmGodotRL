@@ -3,7 +3,6 @@ import datetime
 import pathlib
 from typing import Callable
 
-import gymnasium as gym
 import numpy as np
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import (
@@ -11,13 +10,13 @@ from stable_baselines3.common.callbacks import (
     CallbackList,
     CheckpointCallback,
 )
-from stable_baselines3.common.vec_env.base_vec_env import VecEnvWrapper
 from stable_baselines3.common.vec_env.vec_monitor import VecMonitor
 from stable_baselines3.common.vec_env.vec_normalize import VecNormalize
 
 from godot_rl.core.utils import can_import
 from godot_rl.wrappers.onnx.stable_baselines_export import export_model_as_onnx
 from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
+from train_sb3 import EpisodeMetrics, METRIC_NAMES
 
 
 if can_import("ray"):
@@ -134,45 +133,6 @@ parser.add_argument("--gamma", default=0.99, type=float, help="Discount factor")
 args, extras = parser.parse_known_args()
 
 
-class GodotInfoExtractor(VecEnvWrapper):
-    """
-    Unpacks '_metrics' from Godot, strips it from observation space,
-    and injects it directly into SB3's 'infos' dictionary.
-    """
-    def __init__(self, venv, metric_names):
-        super().__init__(venv)
-        self.metric_names = metric_names
-
-        if isinstance(self.observation_space, gym.spaces.Dict):
-            new_spaces = {k: v for k, v in self.observation_space.spaces.items() if k != "_metrics"}
-            self.observation_space = gym.spaces.Dict(new_spaces)
-
-    def reset(self):
-        obs = self.venv.reset()
-        if isinstance(obs, dict) and "_metrics" in obs:
-            obs = {k: v for k, v in obs.items() if k != "_metrics"}
-        return obs
-
-    def step_async(self, actions):
-        self.venv.step_async(actions)
-
-    def step_wait(self):
-        obs, rewards, dones, infos = self.venv.step_wait()
-
-        if isinstance(obs, dict) and "_metrics" in obs:
-            metrics_arr = obs["_metrics"]
-            for env_idx in range(self.num_envs):
-                raw_metrics = metrics_arr[env_idx] if len(metrics_arr) > env_idx else []
-                for name_idx, name in enumerate(self.metric_names):
-                    val = float(raw_metrics[name_idx]) if len(raw_metrics) > name_idx else 0.0
-                    infos[env_idx][name] = val
-
-            clean_obs = {k: v for k, v in obs.items() if k != "_metrics"}
-            return clean_obs, rewards, dones, infos
-
-        return obs, rewards, dones, infos
-
-
 class MetricLoggerCallback(BaseCallback):
     """
     Forces all custom info_keywords recorded by VecMonitor into
@@ -278,12 +238,6 @@ def close_env(env):
             print(f"Exception while closing env: {e}")
 
 
-def cleanup(model, env, run_dir):
-    handle_onnx_export(model)
-    handle_model_save(model, run_dir)
-    close_env(env)
-
-
 if args.inference and args.resume_model_path is None:
     raise parser.error("Using --inference requires --resume_model_path to be set.")
 
@@ -307,15 +261,8 @@ env = StableBaselinesGodotEnv(
 )
 
 # 2. Extract metrics into info dict
-info_keywords = (
-    "coverage_pct",
-    "is_success",
-    "hit_obstacle",
-    "hit_nfz",
-    "hit_teammate",
-    "battery_depleted",
-)
-env = GodotInfoExtractor(env, metric_names=info_keywords)
+info_keywords = METRIC_NAMES
+env = EpisodeMetrics(env)
 
 # 3. Native SB3 VecMonitor tracks info_keywords
 env = VecMonitor(env, info_keywords=info_keywords)
@@ -430,4 +377,9 @@ try:
 except (KeyboardInterrupt, ConnectionError, ConnectionResetError) as e:
     print(f"\nTraining interrupted ({type(e).__name__}). Executing cleanup/save...")
 finally:
-    cleanup(model, env, run_dir)
+    try:
+        if not args.inference:
+            handle_model_save(model, run_dir)
+            handle_onnx_export(model)
+    finally:
+        close_env(env)
