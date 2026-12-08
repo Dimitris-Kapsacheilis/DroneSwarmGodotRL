@@ -1,0 +1,6 @@
+[gd_scene load_steps=2 format=3 uid="uid://db2aqdda2gbp1"]
+
+[ext_resource type="Script" path="res://scenes/launch.gd" id="1"]
+
+[node name="Launch" type="Node"]
+script = ExtResource("1")

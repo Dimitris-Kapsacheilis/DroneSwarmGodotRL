@@ -1,19 +1,37 @@
 # RL Interface
 
-`scenes/swarm_test.tscn` hosts one shared episode with three per-drone AI controllers. Stable-Baselines3 treats the three controllers as vectorized agents and uses the same policy for each. Their transitions are correlated because they share one world. Use multiple exported processes for independently seeded worlds.
+The shared-policy PPO trainer sees three agents in one Godot world. Each agent receives 275 observation values by default and emits 60 continuous values encoding 20 XYZ waypoints. The Navigator executes up to three validated waypoints before replanning by default. Either waypoint count can be set as low as one. Execution is capped at the prediction horizon.
 
-## Actions And Observations
+The planner checks straight grid segments with diagonal corner checks, and the Navigator rechecks each segment when it starts. By default, a shorter valid prefix can execute before replanning. The prediction horizon determines both action and observation sizes, so checkpoints require the same horizon at training and inference.
 
-- Each controller advertises `flight_waypoint`, a 60-value continuous action in `[-1, 1]`. The values encode 20 XYZ grid waypoints. The controller validates the proposed trajectory and the Navigator executes up to the configured batch size.
-- Each controller returns a 275-value `obs` vector at the default scene settings. Features include pose, velocity, shared coverage, battery, frontiers, no-fly zones, obstacles, teammates, and trajectory context.
-- Changes to waypoint horizon or feature counts can change the declared spaces and make existing checkpoints incompatible.
+## Action Modes
 
-## Episode Lifecycle
+- `trajectory` (default) accepts absolute waypoints as before. If you predict six and execute one, only the first accepted move can run. The later output values add no control when the first move is valid and execution is capped at one.
+- `local_step` accepts one three-value action in `[-1, 1]`. Each component is scaled to two voxels and rounded to a grid offset from the current cell. Zero means hold. The mode uses one waypoint regardless of the older MPC flags. It adds seven observation values: busy state, active target offset, and the sensor heading (including the heading retained while stopped). The default observation size is 111. Start with `--action_repeat 4`, and use the same action mode and repeat in evaluation.
+- `discrete` chooses one of seven commands: `+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`, or hold, in that order. Each move requests one octree step (three voxels by default), matching the directional observation slots. It uses the same 111-value observation layout as `local_step` and ignores the MPC waypoint counts. Start with `--action_repeat 4` and use the same mode for training and evaluation. Train a fresh checkpoint for this mode.
+- `bounded_routes` chooses one of 19 routes: the six axis directions, hold (index 6), and twelve face diagonals. It builds the configured waypoint horizon from the drone's current voxel, taking up to two voxels per axis per waypoint and reflecting inward at world boundaries. The observations include each choice's first offset. The policy samples only one route index, so the part beyond the execution prefix has no separate action outputs. Boundary validity is guaranteed by construction; NFZ, obstacle and teammate checks are unchanged and can still reject or abort a move. This is not an obstacle action mask. Start a fresh model and use the same action mode, horizon and repeat for evaluation.
 
-- A step advances the configured number of physics ticks. An in-progress trajectory keeps control of the Navigator until its current batch ends.
-- Grid coverage gives positive reward. Invalid moves, revisits, and safety events can reduce reward. Reaching the coverage target gives a completion bonus.
-- Coverage success, collision, no-fly-zone entry, battery depletion, or the action limit can end the shared episode for all three agents.
-- On termination, Sync captures terminal observations and metrics in `info` before rebuilding the shared world once. The observation returned with `done` is the starting state of the next episode.
-- Seeded launches initialize the random streams used by zones, obstacle placement, drone placement, and optional observation noise. The first explicit reset uses these seeded streams.
+All modes reject blocked or unsafe moves; the simulator does not silently substitute a different destination. The observation includes vectors to the closest NFZ bounds, relative positions and velocities for obstacles and teammates, and directional static and dynamic clearance. The dynamic slots report signed margins against the planner's clearance threshold at observation time. They are inputs to PPO, not a hard action mask. Distinguish ignored busy commands (`busy_action_pct`), commands decoded as holds (`hold_action_pct`), moves that started (`started_move_pct`), static and dynamic rejections, and `safety_aborts` after movement started. The last three counts are per drone per episode. In trajectory mode, a later segment may fail after the first move started.
 
-Terminal metrics include coverage percentage, success, collision types, no-fly-zone entry, and battery depletion. The PPO trainer passes them to SB3's episode monitor.
+## Missions
+
+- **Coverage** rewards newly discovered free voxels and gives a completion bonus at the configured threshold. The observation includes cumulative coverage and frontier positions.
+- **Patrol** rewards the time integral of team mean heat (default weight 150), new or restored heat added by the team (200), and each drone's share of that new heat (450). The last two terms divide the heat gain by the number of free voxels. At each sensor sample a voxel gains only the difference between its current heat and the strongest reading, if higher. The strongest drone receives credit; ties split the credit. Repeated readings that add no heat earn no gain bonus. The observation still uses live mean heat and nearby cold grid samples. Invalid-move and abort penalties remain per drone, and a terminal safety failure is still shared.
+
+The cone faces along the current navigation segment and widens over its five-voxel default depth. Its depth and field of view are configurable. An idle drone retains its last heading and starts facing Godot's forward axis after reset. The legacy sphere uses the sensor radius as its maximum range, and the axis-aligned box uses it as its half-width. Heat is strongest close to the drone and falls off with forward and lateral distance. Grid boundaries clip the footprint, and blocked cells stay excluded.
+
+On **GridManager**, **Heat Decay Seconds** sets the lifetime of a fully heated voxel. It defaults to 300 simulated seconds. **Heat Distance Falloff** scales how much heat each sensor reading deposits. Set it to 0 for uniform readings, 1 for the standard falloff, or above 1 for a steeper drop with distance. Cells that start with partial heat cool sooner. Training and evaluation expose these settings as `--heat_decay_seconds` and `--heat_distance_falloff`.
+
+## Episodes
+
+Both missions apply shared terminal penalties of -200 for an obstacle collision, -180 for a teammate collision, and -25 for an NFZ violation by default. Rewards and TensorBoard rollout statistics may differ from runs made before the observation and penalty fixes.
+
+Local training defaults to `--nfz_training block`: Godot rejects routes through no-fly zones. Use `--nfz_training penalize` to let a simulated drone attempt those routes. The first detected entry stops that drone and ends the shared episode with the NFZ penalty. Zone observations, spawn restrictions and heat scoring are unchanged. Static obstacles, teammates, and world bounds remain protected by the existing checks. Use the same flag in evaluation to measure learned avoidance rather than the protection supplied by the NFZ route filter.
+
+The bridge captures each agent's terminal observation and metrics before resetting the shared world once. The observation returned with `done` starts the next episode. A shared policy-decision cap sends `TimeLimit.truncated` so PPO can bootstrap from the terminal observation. The accepted-path action cap, battery limit, safety events, and coverage success still apply.
+
+Patrol metrics report current mean heat and the time-weighted mean over the episode. Coverage percentage remains available in patrol as a secondary diagnostic. Headless runs omit trail rendering. Visible runs sample the simulation independently of the slower trail rebuilds.
+
+The HUD's patrol heat percentage is total current heat divided by the traversable voxel count. The heat score is the same total before normalization. One fully heated voxel contributes one point. The rendered trail uses that same voxel heat for color and opacity, and fades in simulated time between mesh uploads.
+
+Patrol's local mission observations use live heat, so a cooled voxel becomes a candidate for another visit. Coverage keeps the visited-state semantics. Directional observations mark out-of-grid samples blocked and use the planner's straight-path check. Drone and teammate velocity observations use Navigator movement for the kinematic drone bodies. The observation dimensions are unchanged, but these features differ from observations used to train earlier checkpoints.

@@ -8,6 +8,12 @@ enum ControlModes { HUMAN, TRAINING, ONNX_INFERENCE }
 @export_range(0, 10, 0.1, "or_greater") var speed_up := 1.0
 @export var onnx_model_path := ""
 @export var shared_episode := false
+@export var interactive_training := false
+@export_range(0, 10000000) var max_episode_timesteps := 1200
+var episode_timesteps := 0
+var macro_actions := false
+var _waiting_for_action := false
+var _message_size := -1
 
 # Onnx model stored for each requested path
 var onnx_models: Dictionary
@@ -51,26 +57,26 @@ var _obs_space_training: Array[Dictionary] = []
 
 # Called when the node enters the scene tree for the first time.
 func _ready():
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	# Collect the transition after this tick's drone and grid updates.
+	process_physics_priority = 100
 	_initialize.call_deferred()
 
 
 func _initialize():
 	_get_agents()
 	args = _get_args()
-	Engine.physics_ticks_per_second = _get_speedup() * 60  # Replace with function body.
+	macro_actions = args.get("macro_actions", "false") == "true"
+	Engine.physics_ticks_per_second = _get_speedup() * 60
 	Engine.time_scale = _get_speedup() * 1.0
-	prints(
-		"physics ticks",
-		Engine.physics_ticks_per_second,
-		Engine.time_scale,
-		_get_speedup(),
-		speed_up
-	)
 
 	_set_heuristic("human", all_agents)
 
 	_set_seed()
 	_set_action_repeat()
+	max_episode_timesteps = maxi(0, args.get("max_episode_timesteps", str(max_episode_timesteps)).to_int())
+	if get_parent().has_method("configure_training"):
+		get_parent().configure_training(args)
 	_initialize_training_agents()
 	_initialize_inference_agents()
 	_initialize_demo_recording()
@@ -88,12 +94,14 @@ func _initialize_training_agents():
 		connected = connect_to_server()
 		if connected:
 			_set_heuristic("model", agents_training)
-			_handshake()
+			if not _handshake():
+				_close_training()
+				return
 			_send_env_info()
 		else:
 			push_warning(
-				"Couldn't connect to Python server, using human controls instead. ",
-				"Did you start the training server using e.g. `gdrl` from the console?"
+				"No Python trainer on port %s. Using human controls. Start training/train_sb3.py before playing in editor mode."
+				% _get_port()
 			)
 
 
@@ -166,6 +174,8 @@ func _initialize_demo_recording():
 
 
 func _physics_process(_delta):
+	if not initialized or _waiting_for_action:
+		return
 	# two modes, human control, agent control
 	# pause tree, send obs, get actions, set actions, unpause tree
 
@@ -184,13 +194,20 @@ func _physics_process(_delta):
 
 func _training_process():
 	if connected:
+		_waiting_for_action = true
 		get_tree().set_pause(true)
 
 		if need_to_send_obs:
 			need_to_send_obs = false
+			var world := get_parent()
+			if world.has_method("prepare_training_transition"):
+				world.prepare_training_transition()
 			var obs = _get_obs_from_agents(agents_training)
 			var reward = _get_reward_from_agents()
 			var done = _get_done_from_agents()
+			var truncated: bool = shared_episode and not done.has(true) and max_episode_timesteps > 0 and episode_timesteps >= max_episode_timesteps
+			if truncated:
+				done.fill(true)
 			var info: Array[Dictionary] = []
 			for i in range(agents_training.size()):
 				var agent = agents_training[i]
@@ -199,15 +216,41 @@ func _training_process():
 					if agent.has_method("get_terminal_info"):
 						agent_info = agent.get_terminal_info()
 					agent_info["terminal_observation"] = obs[i]
+					agent_info["TimeLimit.truncated"] = truncated
+					agent_info["episode_timesteps"] = episode_timesteps
+					agent_info["simulated_seconds"] = episode_timesteps * action_repeat * Engine.time_scale / Engine.physics_ticks_per_second
+					if truncated:
+						agent_info["termination_reason"] = "Time limit"
+				if macro_actions:
+					agent_info["decision_ready"] = done[i] or agent.is_ready_for_decision()
 				info.append(agent_info)
 			if done.has(true):
 				_reset_finished_agents(agents_training, done)
+				episode_timesteps = 0
 				obs = _get_obs_from_agents(agents_training)
 
 			var reply = {"type": "step", "obs": obs, "reward": reward, "done": done, "info": info}
 			_send_dict_as_json_message(reply)
 
-		handle_message()
+func _process(_delta: float) -> void:
+	if not _waiting_for_action or not connected:
+		return
+	stream.poll()
+	if stream.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+		_close_training()
+		return
+	if _message_size < 0:
+		if stream.get_available_bytes() < 4:
+			return
+		_message_size = stream.get_u32()
+		if _message_size < 1 or _message_size > 4194304:
+			_close_training()
+			return
+	if stream.get_available_bytes() < _message_size:
+		return
+	var message = JSON.parse_string(stream.get_utf8_string(_message_size))
+	_message_size = -1
+	handle_message(message)
 
 
 func _inference_process():
@@ -271,6 +314,8 @@ func _demo_record_process():
 
 
 func _heuristic_process():
+	if interactive_training:
+		return
 	for agent in agents_heuristic:
 		_reset_agents_if_done(agents_heuristic)
 
@@ -282,7 +327,7 @@ func _extract_action_dict(action_array: Array, action_space: Dictionary, action_
 		var size = action_space[key]["size"]	
 		var action_type = action_space[key]["action_type"]
 		if action_type == "discrete":
-			var largest_logit: float # Value of the largest logit for this action in the actions array
+			var largest_logit := -INF # Value of the largest logit for this action in the actions array
 			var largest_logit_idx: int # Index of the largest logit for this action in the actions array
 			for logit_idx in range(0, size):
 				var logit_value = action_array[index + logit_idx]
@@ -321,6 +366,9 @@ func _set_agent_mode(agent: Node):
 
 
 func _get_agents():
+	agents_training.clear()
+	agents_inference.clear()
+	agents_heuristic.clear()
 	all_agents = get_tree().get_nodes_in_group("AGENT")
 	for agent in all_agents:
 		_set_agent_mode(agent)
@@ -349,29 +397,27 @@ func _set_heuristic(heuristic, agents: Array):
 		agent.set_heuristic(heuristic)
 
 
-func _handshake():
-	print("performing handshake")
-
+func _handshake() -> bool:
 	var json_dict = _get_dict_json_message()
-	assert(json_dict["type"] == "handshake")
+	if not json_dict is Dictionary or json_dict.get("type") != "handshake":
+		push_warning("The local RL connection did not send a valid handshake.")
+		return false
 	var major_version = json_dict["major_version"]
 	var minor_version = json_dict["minor_version"]
-	if major_version != MAJOR_VERSION:
-		print("WARNING: major verison mismatch ", major_version, " ", MAJOR_VERSION)
-	if minor_version != MINOR_VERSION:
-		print("WARNING: minor verison mismatch ", minor_version, " ", MINOR_VERSION)
-
-	print("handshake complete")
+	if major_version != MAJOR_VERSION or minor_version != MINOR_VERSION:
+		push_warning("Godot RL protocol mismatch: Python %s.%s, Godot %s.%s" % [
+			major_version, minor_version, MAJOR_VERSION, MINOR_VERSION
+		])
+	return true
 
 
 func _get_dict_json_message():
 	# returns a dictionary from of the most recent message
 	# this is not waiting
+	var deadline := Time.get_ticks_msec() + 3000
 	while stream.get_available_bytes() == 0:
 		stream.poll()
-		if stream.get_status() != 2:
-			print("server disconnected status, closing")
-			get_tree().quit()
+		if stream.get_status() != StreamPeerTCP.STATUS_CONNECTED or Time.get_ticks_msec() >= deadline:
 			return null
 
 		OS.delay_usec(10)
@@ -419,7 +465,6 @@ func connect_to_server():
 
 
 func _get_args():
-	print("getting command line arguments")
 	var arguments = {}
 	for argument in OS.get_cmdline_args() + OS.get_cmdline_user_args():
 		if argument.find("=") > -1:
@@ -457,34 +502,69 @@ func disconnect_from_server():
 	stream.disconnect_from_host()
 
 
-func handle_message() -> bool:
-	while true:
-		var message = _get_dict_json_message()
-		if not message is Dictionary:
-			get_tree().quit()
-			return false
+func connect_interactive_training(port: int) -> bool:
+	if not interactive_training or not initialized or connected:
+		return false
+	args["port"] = str(port)
+	control_mode = ControlModes.TRAINING
+	for agent in get_tree().get_nodes_in_group("AGENT"):
+		agent.control_mode = agent.ControlModes.INHERIT_FROM_SYNC
+	_get_agents()
+	_initialize_training_agents()
+	if not connected:
+		_close_training()
+	return connected
 
-		match message.get("type"):
-			"close":
-				get_tree().quit()
-				return true
-			"reset":
-				_reset_agents(agents_training)
-				var obs = _get_obs_from_agents(agents_training)
-				_send_dict_as_json_message({"type": "reset", "obs": obs})
-			"call":
-				var returns = _call_method_on_agents(message["method"])
-				_send_dict_as_json_message({"type": "call", "returns": returns})
-			"action":
+
+func handle_message(message: Variant) -> void:
+	if not message is Dictionary:
+		_close_training()
+		return
+	match message.get("type"):
+		"close":
+			_close_training()
+		"reset":
+			_reset_agents(agents_training)
+			episode_timesteps = 0
+			var obs = _get_obs_from_agents(agents_training)
+			_send_dict_as_json_message({"type": "reset", "obs": obs})
+		"call":
+			var returns = _call_method_on_agents(message["method"])
+			_send_dict_as_json_message({"type": "call", "returns": returns})
+		"action":
+			if macro_actions:
+				for i in range(agents_training.size()):
+					if agents_training[i].is_ready_for_decision():
+						agents_training[i].set_action(message["action"][i])
+			else:
 				_set_agent_actions(message["action"], agents_training)
-				need_to_send_obs = true
-				get_tree().set_pause(false)
-				return true
-			_:
-				push_error("Unhandled training message: %s" % message.get("type"))
-				get_tree().quit(1)
-				return false
-	return false
+			episode_timesteps += 1
+			need_to_send_obs = true
+			_waiting_for_action = false
+			get_tree().set_pause(false)
+		_:
+			push_error("Unhandled training message: %s" % message.get("type"))
+			_close_training()
+
+
+func _close_training() -> void:
+	connected = false
+	_waiting_for_action = false
+	if not interactive_training:
+		get_tree().quit()
+		return
+	if stream != null:
+		stream.disconnect_from_host()
+	_message_size = -1
+	need_to_send_obs = false
+	episode_timesteps = 0
+	n_action_steps = 0
+	control_mode = ControlModes.HUMAN
+	for agent in get_tree().get_nodes_in_group("AGENT"):
+		agent.control_mode = agent.ControlModes.INHERIT_FROM_SYNC
+	_get_agents()
+	_set_heuristic("human", all_agents)
+	get_tree().paused = false
 
 
 func _call_method_on_agents(method):

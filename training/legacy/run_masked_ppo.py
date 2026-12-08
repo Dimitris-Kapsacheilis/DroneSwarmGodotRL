@@ -1,5 +1,5 @@
 """
-Runner script: trains MaskedPPO against a Godot RL Agents environment.
+Legacy runner for a discrete-action Godot RL Agents environment.
 Usage:
     python run_masked_ppo.py --env_path /path/to/your/godot_binary --num_envs 4
 Requirements:

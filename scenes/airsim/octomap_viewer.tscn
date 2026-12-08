@@ -2,7 +2,7 @@
 
 [ext_resource type="Script" path="res://scripts/WaypointManager.gd" id="1_8ynq4"]
 [ext_resource type="Script" path="res://scripts/WaypointSender.gd" id="1_e4ci5"]
-[ext_resource type="Script" path="res://octomap_test.gd" id="1_rvvc6"]
+[ext_resource type="Script" path="res://scenes/airsim/octomap_viewer.gd" id="1_rvvc6"]
 [ext_resource type="Script" path="res://scripts/OctoMapReceiver.gd" id="2_p6emw"]
 
 [sub_resource type="StandardMaterial3D" id="DroneMaterial"]

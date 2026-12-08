@@ -1,0 +1,43 @@
+import argparse
+import unittest
+from unittest.mock import Mock
+
+import numpy as np
+from gymnasium.spaces import MultiDiscrete
+
+from evaluate import apply_recorded_options, predict_actions
+from train_sb3 import ENV_OPTIONS
+
+
+class EvaluateTest(unittest.TestCase):
+    def test_record_restores_effective_settings_and_preserves_overrides(self):
+        args = argparse.Namespace(**dict.fromkeys((*ENV_OPTIONS, "speedup", "action_repeat", "macro_actions")))
+        args.scenario = "cluttered"
+        args.nfz_training = "penalize"
+        apply_recorded_options(args, {
+            "mission": "patrol", "action_mode": "bounded_routes", "macro_actions": True,
+            "scenario": "standard", "nfz_training": "block", "simulation_speed": 4,
+            "trajectory_waypoints": 20, "trajectory_execution_waypoints": 1,
+        })
+        self.assertEqual(args.action_mode, "bounded_routes")
+        self.assertTrue(args.macro_actions)
+        self.assertEqual(args.mpc_prediction_horizon, 20)
+        self.assertEqual(args.mpc_execution_steps, 1)
+        self.assertEqual(args.speedup, 4)
+        self.assertEqual(args.scenario, "cluttered")
+        self.assertEqual(args.nfz_training, "penalize")
+        self.assertEqual(args.patrol_heat_reward_weight, 100.0)
+        self.assertEqual(args.patrol_team_gain_reward_weight, 0.0)
+        self.assertEqual(args.patrol_drone_gain_reward_weight, 0.0)
+
+    def test_macro_inference_does_not_sample_busy_drones(self):
+        model = Mock()
+        model.predict.return_value = (np.array([[3], [8]]), None)
+        states = {"obs": np.array([[1.0], [2.0], [3.0]])}
+        ready = np.array([True, False, True])
+        actions = predict_actions(model, states, ready, MultiDiscrete([19]), deterministic=False)
+        np.testing.assert_array_equal(actions, [[3], [0], [8]])
+        np.testing.assert_array_equal(model.predict.call_args.args[0]["obs"], [[1.0], [3.0]])
+        self.assertFalse(model.predict.call_args.kwargs["deterministic"])
+        predict_actions(model, states, ~np.ones(3, dtype=bool), MultiDiscrete([19]), deterministic=True)
+        model.predict.assert_called_once()

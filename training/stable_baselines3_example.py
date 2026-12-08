@@ -1,5 +1,4 @@
 import argparse
-import datetime
 import pathlib
 from typing import Callable
 
@@ -17,6 +16,7 @@ from godot_rl.core.utils import can_import
 from godot_rl.wrappers.onnx.stable_baselines_export import export_model_as_onnx
 from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
 from train_sb3 import EpisodeMetrics, METRIC_NAMES
+from run_records import append_settings, create_run
 
 
 if can_import("ray"):
@@ -32,7 +32,7 @@ parser.add_argument(
 )
 parser.add_argument(
     "--experiment_dir",
-    default="./logs",
+    default="training/runs",
     type=str,
     help="Base directory to store run logs, models, and checkpoints",
 )
@@ -241,14 +241,10 @@ def close_env(env):
 if args.inference and args.resume_model_path is None:
     raise parser.error("Using --inference requires --resume_model_path to be set.")
 
-timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-run_name = f"{args.experiment_name}_{timestamp}"
-run_dir = (pathlib.Path(args.experiment_dir) / run_name).resolve()
+run_dir, parameters = create_run(args.experiment_dir, args.experiment_name, args)
 
 path_checkpoint = run_dir / "checkpoints"
 path_best_model = run_dir / "best_model"
-run_dir.mkdir(parents=True, exist_ok=True)
-print(f"Run output directory: {run_dir}")
 
 # 1. Base Godot RL Environment
 env = StableBaselinesGodotEnv(
@@ -263,9 +259,10 @@ env = StableBaselinesGodotEnv(
 # 2. Extract metrics into info dict
 info_keywords = METRIC_NAMES
 env = EpisodeMetrics(env)
+append_settings(parameters, "Godot", {"worlds": env.get_run_settings()})
 
 # 3. Native SB3 VecMonitor tracks info_keywords
-env = VecMonitor(env, info_keywords=info_keywords)
+env = VecMonitor(env, filename=str(run_dir / "episodes"), info_keywords=info_keywords)
 
 norm_path = None
 if args.resume_model_path:

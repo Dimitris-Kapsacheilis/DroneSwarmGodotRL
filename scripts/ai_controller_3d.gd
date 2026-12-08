@@ -34,8 +34,10 @@ var navigator: Node3D = null
 @export_group("Trajectory MPC")
 
 @export_range(1, 3, 1) var expected_drone_count: int = 3
-@export_range(3, 50, 1) var mpc_prediction_horizon: int = 20
-@export_range(1, 10, 1) var mpc_execution_steps: int = 3
+var mpc_prediction_horizon := 20
+var mpc_execution_steps := 3
+const LOCAL_STEP_CELLS := 2
+var action_mode := "trajectory"
 
 @export var mpc_prediction_seconds: float = 2.5
 @export var mpc_base_clearance: float = 2.5
@@ -43,10 +45,7 @@ var navigator: Node3D = null
 @export var mpc_dynamic_prediction_samples: int = 4
 
 @export var adaptive_horizon_enabled: bool = true
-@export var reject_unsafe_first_execution_batch: bool = true
-
-# 20 waypoints x 3 coordinates = 60 action values.
-var mpc_action_size: int = 60
+@export var reject_unsafe_first_execution_batch: bool = false
 
 var pending_waypoints: Array[Vector3i] = []
 var pending_waypoint_index: int = 0
@@ -95,6 +94,7 @@ var last_minimum_clearance: float = INF
 @export var teammate_danger_radius: float = 6.0
 
 @export var enable_nfz_detection: bool = true
+var penalize_nfz_entry_in_simulation := false
 
 
 # ============================================================
@@ -129,7 +129,8 @@ func get_expected_observation_size() -> int:
 		* 3
 	)
 
-	return original_size + teammate_prediction_size
+	var route_features := 3 * _categorical_action_count() if action_mode == "bounded_routes" else 0
+	return original_size + teammate_prediction_size + (7 if action_mode != "trajectory" else 0) + route_features
 
 
 # ============================================================
@@ -145,6 +146,13 @@ func get_expected_observation_size() -> int:
 @export var battery_depletion_penalty: float = 15.0
 
 @export var voxel_reward_weight: float = 0.25
+@export var patrol_heat_reward_weight: float = 150.0
+@export var patrol_team_gain_reward_weight: float = 200.0
+@export var patrol_drone_gain_reward_weight: float = 450.0
+@export var patrol_invalid_move_penalty: float = 0.05
+var _previous_heat_integral := 0.0
+var _previous_team_heat_gain := 0.0
+var _previous_drone_heat_gain := 0.0
 @export var time_step_penalty: float = 0.04
 @export var invalid_move_penalty: float = 1.0
 @export var revisit_penalty: float = 0.15
@@ -179,6 +187,14 @@ var cached_centroids: Array = []
 var _cached_nfz_nodes: Array = []
 
 var actions_taken: int = 0
+var _policy_decisions := 0
+var _busy_policy_actions := 0
+var _rejected_moves := 0
+var _static_rejections := 0
+var _dynamic_rejections := 0
+var _hold_actions := 0
+var _started_moves := 0
+var _safety_aborts := 0
 var previous_coverage: float = 0.0
 var previous_discovered_voxels: int = 0
 
@@ -218,6 +234,12 @@ const DIRECTIONS: Array[Vector3i] = [
 	Vector3i(0, 0, -1),
 	Vector3i(0, 0, 0)
 ]
+const ROUTE_STRIDE := 2
+const ROUTE_DIAGONALS: Array[Vector3i] = [
+	Vector3i(1, 1, 0), Vector3i(1, -1, 0), Vector3i(-1, 1, 0), Vector3i(-1, -1, 0),
+	Vector3i(1, 0, 1), Vector3i(1, 0, -1), Vector3i(-1, 0, 1), Vector3i(-1, 0, -1),
+	Vector3i(0, 1, 1), Vector3i(0, 1, -1), Vector3i(0, -1, 1), Vector3i(0, -1, -1),
+]
 
 
 # ============================================================
@@ -229,8 +251,6 @@ func _ready() -> void:
 
 	_resolve_drone_and_navigator()
 	_connect_drone_signals()
-
-	mpc_action_size = mpc_prediction_horizon * 3
 
 	if expected_drone_count != 3:
 		push_warning(
@@ -309,8 +329,10 @@ func _physics_process(_delta: float) -> void:
 			return
 
 	# NFZ monitoring.
-	if enable_nfz_detection and _is_inside_any_nfz(drone_pos):
+	if (enable_nfz_detection or penalize_nfz_entry_in_simulation) and _is_inside_any_nfz(drone_pos):
 		violated = true
+		if is_instance_valid(navigator):
+			navigator.cancel_current_target()
 
 		if is_instance_valid(swarm_controller):
 			swarm_controller.trigger_swarm_failure(
@@ -430,7 +452,6 @@ func _check_imminent_obstacle_danger(drone_pos: Vector3) -> void:
 		return
 
 	var should_abort := false
-	var reason := ""
 
 	# Static grid safety.
 	if enforce_blocked_cells and is_instance_valid(grid_manager):
@@ -440,10 +461,9 @@ func _check_imminent_obstacle_danger(drone_pos: Vector3) -> void:
 		# IMPORTANT: abort when the path is NOT safe.
 		if not grid_manager.is_straight_path_safe(
 			current_grid,
-			target_grid
+			target_grid, penalize_nfz_entry_in_simulation
 		):
 			should_abort = true
-			reason = "Trajectory intersects a blocked grid cell"
 
 	# Dynamic obstacle safety.
 	if not should_abort:
@@ -463,10 +483,6 @@ func _check_imminent_obstacle_danger(drone_pos: Vector3) -> void:
 
 			if clearance < critical_obstacle_radius:
 				should_abort = true
-				reason = "Trajectory intersects obstacle '%s' (%.2fm)" % [
-					obstacle.name,
-					clearance
-				]
 				break
 
 	# Teammate safety.
@@ -487,18 +503,9 @@ func _check_imminent_obstacle_danger(drone_pos: Vector3) -> void:
 
 			if clearance < critical_obstacle_radius * 0.75:
 				should_abort = true
-				reason = "Trajectory intersects teammate '%s' (%.2fm)" % [
-					teammate.name,
-					clearance
-				]
 				break
 
 	if should_abort:
-		print(
-			"[SAFETY SYSTEM] %s canceled waypoint! Reason: %s"
-			% [drone.name, reason]
-		)
-
 		if navigator.has_method("cancel_current_target"):
 			navigator.cancel_current_target()
 
@@ -506,6 +513,7 @@ func _check_imminent_obstacle_danger(drone_pos: Vector3) -> void:
 		pending_waypoint_index = 0
 		executing_mpc_batch = false
 		_waypoint_aborted_due_to_hazard = true
+		_safety_aborts += 1
 
 
 func _track_transit_obstacle_proximity(drone_pos: Vector3) -> void:
@@ -532,17 +540,40 @@ func _get_current_grid_pos() -> Vector3i:
 # ============================================================
 
 func get_action_space() -> Dictionary:
+	var action_count := _categorical_action_count()
+	if action_count > 0:
+		return {"flight_waypoint": {"action_type": "discrete", "size": action_count}}
 	return {
 		"flight_waypoint": {
 			"action_type": "continuous",
-			"size": mpc_action_size
+			"size": mpc_prediction_horizon * 3
 		}
 	}
+
+func _categorical_action_count() -> int:
+	if action_mode == "bounded_routes":
+		return DIRECTIONS.size() + ROUTE_DIAGONALS.size()
+	return DIRECTIONS.size() if action_mode == "discrete" else 0
+
+func configure_actions(mode: String, prediction_horizon: int, execution_steps: int, decision_ticks: int) -> void:
+	action_mode = mode if mode in ["local_step", "discrete", "bounded_routes"] else "trajectory"
+	if action_mode in ["trajectory", "bounded_routes"]:
+		mpc_prediction_horizon = maxi(1, prediction_horizon)
+		mpc_execution_steps = clampi(execution_steps, 1, mpc_prediction_horizon)
+	else:
+		mpc_prediction_horizon = 1
+		mpc_execution_steps = 1
+		var simulated_tick := Engine.time_scale / Engine.physics_ticks_per_second
+		mpc_prediction_seconds = decision_ticks * simulated_tick
 
 
 # ============================================================
 # MPC ACTION PARSING
 # ============================================================
+
+func is_ready_for_decision() -> bool:
+	return not done and not needs_reset and not executing_mpc_batch and not _navigator_has_target()
+
 
 func set_action(action) -> void:
 	if done or needs_reset or (is_instance_valid(swarm_controller) and swarm_controller.swarm_failed):
@@ -555,30 +586,70 @@ func set_action(action) -> void:
 	):
 		return
 
+	_policy_decisions += 1
 	# Do not overwrite a trajectory that is currently executing.
 	if _navigator_has_target() or executing_mpc_batch:
+		_busy_policy_actions += 1
 		return
 
 	var values: Array[float] = _extract_action_values(action)
+	var action_count := _categorical_action_count()
+	var mpc_action_size := 1 if action_count > 0 else mpc_prediction_horizon * 3
 
-	if values.size() < mpc_action_size:
+	if values.size() != mpc_action_size:
 		push_warning(
 			"MPC received %d action values; expected %d."
 			% [values.size(), mpc_action_size]
 		)
 
-		_invalid_move_penalized = true
+		_reject_move()
 		return
+
+	var predicted_points: Array[Vector3i]
+	if action_count > 0:
+		var index := int(values[0])
+		if values[0] != float(index) or index < 0 or index >= action_count:
+			_reject_move()
+			return
+		var cell := _get_current_grid_pos()
+		if action_mode == "bounded_routes":
+			predicted_points = _bounded_route(cell, index, mpc_prediction_horizon)
+		else:
+			predicted_points = [_direction_sample(cell, index)]
+	elif action_mode == "local_step":
+		var offset := Vector3(values[0], values[1], values[2]).clamp(-Vector3.ONE, Vector3.ONE)
+		predicted_points = [_get_current_grid_pos() + Vector3i((offset * LOCAL_STEP_CELLS).round())]
+	else:
+		predicted_points = _decode_trajectory(values)
 
 	actions_taken += 1
-
-	var predicted_points: Array[Vector3i] = _decode_trajectory(values)
-
-	if predicted_points.size() != mpc_prediction_horizon:
-		_invalid_move_penalized = true
-		return
-
 	_plan_and_execute_mpc_trajectory(predicted_points)
+
+func _bounded_route(cell: Vector3i, index: int, length: int) -> Array[Vector3i]:
+	var direction := DIRECTIONS[index] if index < DIRECTIONS.size() else ROUTE_DIAGONALS[index - DIRECTIONS.size()]
+	var maximum: Vector3i = grid_manager.grid_size - Vector3i.ONE
+	var route: Array[Vector3i] = []
+	for _step in range(length):
+		var next := cell + direction * ROUTE_STRIDE
+		# Reflect at the world boundary only. The safety planner checks the selected route.
+		for axis in range(3):
+			if next[axis] < 0:
+				next[axis] = ROUTE_STRIDE if cell[axis] == 0 else 0
+				direction[axis] *= -1
+			elif next[axis] > maximum[axis]:
+				next[axis] = maximum[axis] - ROUTE_STRIDE if cell[axis] == maximum[axis] else maximum[axis]
+				direction[axis] *= -1
+		cell = next.clamp(Vector3i.ZERO, maximum)
+		route.append(cell)
+	return route
+
+func _reject_move(reason: String = "") -> void:
+	_invalid_move_penalized = true
+	_rejected_moves += 1
+	if reason == "static":
+		_static_rejections += 1
+	elif reason == "dynamic":
+		_dynamic_rejections += 1
 
 
 func _extract_action_values(action) -> Array[float]:
@@ -590,6 +661,9 @@ func _extract_action_values(action) -> Array[float]:
 			return result
 
 		raw = action["flight_waypoint"]
+	if (raw is int or raw is float) and is_finite(float(raw)):
+		result.append(float(raw))
+		return result
 
 	if (
 		raw is Array
@@ -667,34 +741,24 @@ func _plan_and_execute_mpc_trajectory(
 	var previous_world: Vector3 = drone.global_position
 
 	var validated_points: Array[Vector3i] = []
-
-	var adaptive_horizon: int = mpc_prediction_horizon
+	var requested_movement := false
+	var rejection := ""
+	var obstacles := _get_obstacles()
+	var teammates := _get_teammates()
 
 	for i in range(predicted_points.size()):
 		var candidate: Vector3i = predicted_points[i]
 
 		if candidate == previous_coord:
 			continue
+		requested_movement = true
 
-		if not grid_manager.is_cell_strictly_free(candidate):
+		if grid_manager.trace_direct_cells(previous_coord, candidate, penalize_nfz_entry_in_simulation).is_empty():
+			rejection = "static"
 			if adaptive_horizon_enabled:
-				adaptive_horizon = mini(adaptive_horizon, i)
 				break
 
-			_invalid_move_penalized = true
-			return
-
-		var path: Array[Vector3] = grid_manager.find_path(
-			previous_coord,
-			candidate
-		)
-
-		if not _is_grid_path_safe(path, previous_coord):
-			if adaptive_horizon_enabled:
-				adaptive_horizon = mini(adaptive_horizon, i)
-				break
-
-			_invalid_move_penalized = true
+			_reject_move(rejection)
 			return
 
 		var candidate_world: Vector3 = grid_manager.grid_to_world(
@@ -704,7 +768,7 @@ func _plan_and_execute_mpc_trajectory(
 		var clearance: float = _evaluate_dynamic_clearance(
 			previous_world,
 			candidate_world,
-			i
+			i, obstacles, teammates
 		)
 
 		last_minimum_clearance = minf(
@@ -712,14 +776,14 @@ func _plan_and_execute_mpc_trajectory(
 			clearance
 		)
 
-		var required_clearance: float = _get_adaptive_clearance(i)
+		var required_clearance: float = _get_adaptive_clearance(i, teammates)
 
 		if clearance < required_clearance:
+			rejection = "dynamic"
 			if adaptive_horizon_enabled:
-				adaptive_horizon = mini(adaptive_horizon, i)
 				break
 
-			_invalid_move_penalized = true
+			_reject_move(rejection)
 			return
 
 		validated_points.append(candidate)
@@ -729,12 +793,12 @@ func _plan_and_execute_mpc_trajectory(
 
 		last_validated_horizon = i + 1
 
-	# Do not execute an incomplete first batch when configured to reject it.
-	if validated_points.size() < mpc_execution_steps:
-		_invalid_move_penalized = true
-
-		if reject_unsafe_first_execution_batch:
-			return
+	if not requested_movement:
+		_hold_actions += 1
+		return
+	if reject_unsafe_first_execution_batch and validated_points.size() < mpc_execution_steps:
+		_reject_move(rejection)
+		return
 
 	var execution_count: int = mini(
 		mpc_execution_steps,
@@ -742,46 +806,14 @@ func _plan_and_execute_mpc_trajectory(
 	)
 
 	if execution_count <= 0:
-		_invalid_move_penalized = true
+		_reject_move(rejection)
 		return
 
 	for i in range(execution_count):
 		pending_waypoints.append(validated_points[i])
 
-	print(
-		"[MPC] Validated %d/%d prediction steps. Executing %d."
-		% [
-			last_validated_horizon,
-			mpc_prediction_horizon,
-			execution_count
-		]
-	)
-
 	executing_mpc_batch = true
 	_dispatch_next_mpc_waypoint()
-
-
-func _is_grid_path_safe(
-	path: Array[Vector3],
-	start_coord: Vector3i
-) -> bool:
-	if path.is_empty():
-		return false
-
-	var previous: Vector3i = start_coord
-
-	for point in path:
-		var coord: Vector3i = grid_manager.world_to_grid(point)
-
-		if not grid_manager.is_cell_strictly_free(coord):
-			return false
-
-		if not grid_manager.is_straight_path_safe(previous, coord):
-			return false
-
-		previous = coord
-
-	return true
 
 
 func _dispatch_next_mpc_waypoint() -> void:
@@ -804,39 +836,23 @@ func _dispatch_next_mpc_waypoint() -> void:
 		return
 
 	var target: Vector3i = pending_waypoints[pending_waypoint_index]
-	var current: Vector3i = _get_current_grid_pos()
-
-	if not grid_manager.is_cell_strictly_free(target):
-		_invalid_move_penalized = true
+	if not navigator.start_direct_segment(target, penalize_nfz_entry_in_simulation):
+		_reject_move("static")
 		pending_waypoints.clear()
 		pending_waypoint_index = 0
 		executing_mpc_batch = false
 		return
 
-	if not grid_manager.is_straight_path_safe(current, target):
-		_invalid_move_penalized = true
-		pending_waypoints.clear()
-		pending_waypoint_index = 0
-		executing_mpc_batch = false
-		return
-
-	if not navigator.has_method("perform_action"):
-		push_error("Navigator does not implement perform_action().")
-		pending_waypoints.clear()
-		pending_waypoint_index = 0
-		executing_mpc_batch = false
-		return
-
-	# Only advance the index after confirming the method exists.
+	if pending_waypoint_index == 0:
+		_started_moves += 1
 	pending_waypoint_index += 1
-	navigator.perform_action(target)
 
 
 # ============================================================
 # ADAPTIVE MPC CLEARANCE
 # ============================================================
 
-func _get_adaptive_clearance(step_index: int) -> float:
+func _get_adaptive_clearance(step_index: int, teammates: Array) -> float:
 	var clearance: float = mpc_base_clearance
 
 	var horizon_fraction: float = (
@@ -846,7 +862,7 @@ func _get_adaptive_clearance(step_index: int) -> float:
 
 	clearance += horizon_fraction * 0.75
 
-	for teammate in _get_teammates():
+	for teammate in teammates:
 		var relative_position: Vector3 = (
 			teammate.global_position - drone.global_position
 		)
@@ -877,7 +893,9 @@ func _get_adaptive_clearance(step_index: int) -> float:
 func _evaluate_dynamic_clearance(
 	drone_start: Vector3,
 	drone_end: Vector3,
-	trajectory_index: int
+	trajectory_index: int,
+	obstacles: Array,
+	teammates: Array
 ) -> float:
 	var minimum_clearance: float = INF
 
@@ -910,7 +928,7 @@ func _evaluate_dynamic_clearance(
 			fraction
 		)
 
-		for obstacle in _get_obstacles():
+		for obstacle in obstacles:
 			var obstacle_pos: Vector3 = obstacle.global_position
 			var obstacle_vel: Vector3 = _extract_velocity(obstacle)
 
@@ -923,7 +941,7 @@ func _evaluate_dynamic_clearance(
 				projected_drone.distance_to(projected_obstacle)
 			)
 
-		for teammate in _get_teammates():
+		for teammate in teammates:
 			var team_pos: Vector3 = teammate.global_position
 			var team_vel: Vector3 = _get_node_velocity(teammate)
 
@@ -945,6 +963,13 @@ func _evaluate_dynamic_clearance(
 # ============================================================
 # OBSERVATIONS
 # ============================================================
+
+func _direction_sample(cell: Vector3i, direction: int) -> Vector3i:
+	if action_mode == "bounded_routes":
+		return _bounded_route(cell, direction, 1)[0]
+	if action_mode == "local_step":
+		return cell + DIRECTIONS[direction] * LOCAL_STEP_CELLS
+	return grid_manager.get_adjacent_octree_center(cell, direction)
 
 func get_obs() -> Dictionary:
 	var expected_size: int = get_expected_observation_size()
@@ -978,6 +1003,8 @@ func get_obs() -> Dictionary:
 	var coverage: float = (
 		grid_manager.get_coverage_percentage() / 100.0
 	)
+	if grid_manager.is_patrol():
+		coverage = grid_manager.patrol_heat.heat_percent / 100.0
 
 	var battery_ratio: float = _get_battery_ratio()
 
@@ -999,7 +1026,7 @@ func get_obs() -> Dictionary:
 	# --------------------------------------------------------
 
 	var centroids: Array[Vector3] = grid_manager.get_frontier_centroids(
-		max_tracked_frontiers
+		max_tracked_frontiers, pos
 	)
 
 	centroids.sort_custom(
@@ -1234,10 +1261,7 @@ func get_obs() -> Dictionary:
 	var current_grid: Vector3i = _get_current_grid_pos()
 
 	for dir_idx in range(DIRECTIONS.size()):
-		var target: Vector3i = grid_manager.get_adjacent_octree_center(
-			current_grid,
-			dir_idx
-		)
+		var target := _direction_sample(current_grid, dir_idx)
 
 		var is_hazard := false
 
@@ -1245,7 +1269,7 @@ func get_obs() -> Dictionary:
 			is_hazard = true
 		elif not grid_manager.is_cell_strictly_free(target):
 			is_hazard = true
-		elif not grid_manager.is_straight_path_safe(current_grid, target):
+		elif grid_manager.trace_direct_cells(current_grid, target).is_empty():
 			is_hazard = true
 
 		obs.append(-1.0 if is_hazard else 1.0)
@@ -1254,40 +1278,34 @@ func get_obs() -> Dictionary:
 	# 6. DYNAMIC CLEARANCE PER DIRECTION
 	# --------------------------------------------------------
 
+	var required_clearance := _get_adaptive_clearance(0, teammates)
 	for dir_idx in range(DIRECTIONS.size()):
-		var target: Vector3i = grid_manager.get_adjacent_octree_center(
-			current_grid,
-			dir_idx
-		)
+		var target := _direction_sample(current_grid, dir_idx)
 
+		if target == current_grid:
+			obs.append(1.0)
+			continue
 		if not grid_manager.is_within_bounds(target):
 			obs.append(-1.0)
 			continue
 
 		var target_world: Vector3 = grid_manager.grid_to_world(target)
-
-		var hazard: float = _evaluate_dynamic_action_hazard(
-			pos,
-			target_world,
-			obstacles,
-			teammates
-		)
-
-		obs.append(hazard)
+		var clearance := _evaluate_dynamic_clearance(pos, target_world, 0, obstacles, teammates)
+		obs.append(clampf((clearance - required_clearance) / maxf(required_clearance, 0.001), -1.0, 1.0))
 
 	# --------------------------------------------------------
-	# 7. LOCAL VISITED STATE
+	# 7. LOCAL MISSION STATE
 	# --------------------------------------------------------
 
 	for dir_idx in range(DIRECTIONS.size()):
-		var target: Vector3i = grid_manager.get_adjacent_octree_center(
-			current_grid,
-			dir_idx
-		)
+		var target := _direction_sample(current_grid, dir_idx)
 
-		var is_visited: bool = grid_manager.visited_cells.has(target)
-
-		obs.append(-1.0 if is_visited else 1.0)
+		if not grid_manager.is_cell_strictly_free(target):
+			obs.append(-1.0)
+		elif grid_manager.is_patrol():
+			obs.append(1.0 - 2.0 * grid_manager.get_live_patrol_heat(target))
+		else:
+			obs.append(-1.0 if grid_manager.visited_cells.has(target) else 1.0)
 
 	# --------------------------------------------------------
 	# 8. PREDICTED TEAMMATE TRAJECTORIES
@@ -1349,6 +1367,21 @@ func get_obs() -> Dictionary:
 	else:
 		_current_frontier_dist = -1.0
 
+	if action_mode != "trajectory":
+		var busy := _navigator_has_target() or executing_mpc_batch
+		var target_offset := Vector3.ZERO
+		var heading := -drone.global_basis.z.normalized()
+		if is_instance_valid(navigator):
+			heading = navigator.sensor_heading
+			if _navigator_has_target():
+				target_offset = (navigator.current_target_pos - pos) / (LOCAL_STEP_CELLS * grid_manager.cell_size)
+		obs.append_array([1.0 if busy else 0.0, target_offset.x, target_offset.y, target_offset.z, heading.x, heading.y, heading.z])
+
+	if action_mode == "bounded_routes":
+		for index in range(_categorical_action_count()):
+			var offset := Vector3(_direction_sample(current_grid, index) - current_grid) / ROUTE_STRIDE
+			obs.append_array([offset.x, offset.y, offset.z])
+
 	# Keep the observation shape stable.
 	if obs.size() != expected_size:
 		push_error(
@@ -1391,6 +1424,10 @@ func _get_node_velocity(node: Node3D) -> Vector3:
 	if not is_instance_valid(node):
 		return Vector3.ZERO
 
+	var nav := node.get_node_or_null("Navigator")
+	if nav != null and nav.rl_mode:
+		return nav.velocity
+
 	if node is RigidBody3D:
 		return (node as RigidBody3D).linear_velocity
 
@@ -1431,89 +1468,6 @@ func _calculate_cpa_distance(
 	).length()
 
 
-func _evaluate_dynamic_action_hazard(
-	drone_start: Vector3,
-	drone_end: Vector3,
-	obstacles: Array,
-	teammates: Array
-) -> float:
-	var minimum_clearance: float = INF
-
-	var direction: Vector3 = drone_end - drone_start
-
-	# A directional observation represents one short movement step,
-	# not the entire MPC prediction horizon.
-	var step_duration: float = (
-		mpc_prediction_seconds
-		/ float(maxi(mpc_prediction_horizon, 1))
-	)
-
-	for obstacle in obstacles:
-		var obstacle_pos: Vector3 = obstacle.global_position
-		var obstacle_vel: Vector3 = _extract_velocity(obstacle)
-
-		for step in range(1, 4):
-			var fraction: float = float(step) / 3.0
-			var t: float = fraction * step_duration
-
-			var projected_drone: Vector3 = (
-				drone_start + direction * fraction
-			)
-
-			var projected_obstacle: Vector3 = (
-				obstacle_pos + obstacle_vel * t
-			)
-
-			minimum_clearance = minf(
-				minimum_clearance,
-				projected_drone.distance_to(projected_obstacle)
-			)
-
-	for teammate in teammates:
-		var team_pos: Vector3 = teammate.global_position
-		var team_vel: Vector3 = _get_node_velocity(teammate)
-
-		for step in range(1, 4):
-			var fraction: float = float(step) / 3.0
-			var t: float = fraction * step_duration
-
-			var projected_drone: Vector3 = (
-				drone_start + direction * fraction
-			)
-
-			var projected_team: Vector3 = (
-				team_pos + team_vel * t
-			)
-
-			minimum_clearance = minf(
-				minimum_clearance,
-				projected_drone.distance_to(projected_team)
-			)
-
-	if minimum_clearance == INF:
-		return 1.0
-
-	if minimum_clearance < critical_obstacle_radius:
-		return -1.0
-
-	if minimum_clearance < obstacle_danger_radius:
-		var danger_range: float = maxf(
-			obstacle_danger_radius - critical_obstacle_radius,
-			0.001
-		)
-
-		return clampf(
-			(
-				(minimum_clearance - critical_obstacle_radius)
-				/ danger_range
-			) * 2.0 - 1.0,
-			-1.0,
-			1.0
-		)
-
-	return 1.0
-
-
 # ============================================================
 # REWARD
 # ============================================================
@@ -1522,33 +1476,12 @@ func get_reward() -> float:
 	if not is_instance_valid(grid_manager):
 		return 0.0
 
-	if violated:
-		_snapshot_terminal_stats()
-		reward = -nfz_violation_penalty
-		done = true
-		needs_reset = true
-		return reward
+	if grid_manager.is_patrol():
+		return _get_patrol_reward()
 
-	if hit_obstacle:
-		_snapshot_terminal_stats()
-		reward = -obstacle_collision_penalty
-		done = true
-		needs_reset = true
-		return reward
-
-	if hit_teammate:
-		_snapshot_terminal_stats()
-		reward = -teammate_collision_penalty
-		done = true
-		needs_reset = true
-		return reward
-
-	if battery_depleted:
-		_snapshot_terminal_stats()
-		reward = -battery_depletion_penalty
-		done = true
-		needs_reset = true
-		return reward
+	var failure_penalty := _get_failure_penalty()
+	if failure_penalty > 0.0:
+		return -failure_penalty
 
 	# All drones receive the completion bonus, including those still in transit.
 	var coverage: float = grid_manager.get_coverage_percentage()
@@ -1742,6 +1675,40 @@ func get_reward() -> float:
 	return reward
 
 
+func _get_patrol_reward() -> float:
+	var heat = grid_manager.patrol_heat
+	var drone_heat_gain: float = heat.get_drone_heat_gain(drone.drone_id)
+	var heat_reward := patrol_heat_reward_weight * (float(heat.score_integral) - _previous_heat_integral)
+	var new_heat_reward := patrol_team_gain_reward_weight * (float(heat.team_heat_gain) - _previous_team_heat_gain)
+	new_heat_reward += patrol_drone_gain_reward_weight * (drone_heat_gain - _previous_drone_heat_gain)
+	heat_reward += new_heat_reward / maxi(1, grid_manager.total_traversable_cells)
+	_previous_heat_integral = heat.score_integral
+	_previous_team_heat_gain = heat.team_heat_gain
+	_previous_drone_heat_gain = drone_heat_gain
+	if _invalid_move_penalized:
+		_invalid_move_penalized = false
+		heat_reward -= patrol_invalid_move_penalty
+	if _waypoint_aborted_due_to_hazard:
+		_waypoint_aborted_due_to_hazard = false
+		heat_reward -= dangerous_action_penalty
+
+	return heat_reward - _get_failure_penalty()
+
+
+func _get_failure_penalty() -> float:
+	# A single drone may report a failure that ends the whole episode.
+	var reason: String = swarm_controller.last_failure_reason if is_instance_valid(swarm_controller) else ""
+	if reason.begins_with("NFZ Violation") or (reason.is_empty() and violated):
+		return nfz_violation_penalty
+	if reason.begins_with("Obstacle Collision") or (reason.is_empty() and hit_obstacle):
+		return obstacle_collision_penalty
+	if reason.begins_with("Teammate Collision") or (reason.is_empty() and hit_teammate):
+		return teammate_collision_penalty
+	if reason.begins_with("Battery Depleted") or (reason.is_empty() and battery_depleted):
+		return battery_depletion_penalty
+	return 0.0
+
+
 # ============================================================
 # TERMINATION
 # ============================================================
@@ -1778,7 +1745,7 @@ func get_done() -> bool:
 		return true
 
 	if is_instance_valid(grid_manager):
-		if grid_manager.get_coverage_percentage() >= coverage_threshold:
+		if not grid_manager.is_patrol() and grid_manager.get_coverage_percentage() >= coverage_threshold:
 			_snapshot_terminal_stats()
 			done = true
 			needs_reset = true
@@ -1801,7 +1768,7 @@ func _snapshot_terminal_stats() -> void:
 	):
 		reason = str(swarm_controller.get("last_failure_reason"))
 
-	var success: bool = coverage >= coverage_threshold and (reason.is_empty() or reason == "Coverage Success [SUCCESS]")
+	var success: bool = is_instance_valid(grid_manager) and not grid_manager.is_patrol() and coverage >= coverage_threshold and (reason.is_empty() or reason == "Coverage Success [SUCCESS]")
 
 	var swarm_obs: bool = hit_obstacle or ("Obstacle" in reason)
 	var swarm_nfz: bool = violated or ("NFZ" in reason)
@@ -1821,12 +1788,76 @@ func _snapshot_terminal_stats() -> void:
 func get_terminal_info() -> Dictionary:
 	_snapshot_terminal_stats()
 	return {
+		"termination_reason": swarm_controller.last_failure_reason if is_instance_valid(swarm_controller) else "",
 		"coverage_pct": _terminal_snapshot[0],
 		"is_success": _terminal_snapshot[1] > 0.0,
 		"hit_obstacle": _terminal_snapshot[2] > 0.0,
 		"hit_nfz": _terminal_snapshot[3] > 0.0,
 		"hit_teammate": _terminal_snapshot[4] > 0.0,
 		"battery_depleted": _terminal_snapshot[5] > 0.0,
+		"patrol_heat_pct": grid_manager.patrol_heat.heat_percent,
+		"patrol_heat_score": grid_manager.patrol_heat.total_heat,
+		"patrol_mean_heat_pct": 100.0 * grid_manager.patrol_heat.score_integral / maxf(grid_manager.patrol_heat.elapsed, 0.001),
+		"patrol_mean_cold_pct": grid_manager.patrol_heat.mean_cold_percent() if grid_manager.is_patrol() else 0.0,
+		"patrol_team_heat_gain": grid_manager.patrol_heat.team_heat_gain,
+		"patrol_drone_heat_gain": grid_manager.patrol_heat.get_drone_heat_gain(drone.drone_id),
+		"busy_action_pct": 100.0 * _busy_policy_actions / maxi(1, _policy_decisions),
+		"policy_decisions": _policy_decisions,
+		"busy_actions": _busy_policy_actions,
+		"started_moves": _started_moves,
+		"hold_actions": _hold_actions,
+		"hold_action_pct": 100.0 * _hold_actions / maxi(1, _policy_decisions),
+		"started_move_pct": 100.0 * _started_moves / maxi(1, _policy_decisions),
+		"rejected_moves": _rejected_moves,
+		"static_rejections": _static_rejections,
+		"dynamic_rejections": _dynamic_rejections,
+		"safety_aborts": _safety_aborts,
+	}
+
+func get_run_settings() -> Dictionary:
+	var scene := get_tree().current_scene
+	var sync := scene.get_node("Sync")
+	return {
+		"godot_version": Engine.get_version_info()["string"],
+		"mission": grid_manager.mission,
+		"sensor_shape": grid_manager.effective_sensor_shape(),
+		"sensor_radius": grid_manager.sensor_radius,
+		"cone_length_voxels": grid_manager.cone_length_voxels,
+		"cone_fov_degrees": grid_manager.cone_fov_degrees,
+		"heat_decay_seconds": grid_manager.heat_decay_seconds,
+		"heat_distance_falloff": grid_manager.heat_distance_falloff,
+		"heat_sample_seconds": grid_manager.heat_sample_seconds,
+		"patrol_heat_reward_weight": patrol_heat_reward_weight,
+		"patrol_team_gain_reward_weight": patrol_team_gain_reward_weight,
+		"patrol_drone_gain_reward_weight": patrol_drone_gain_reward_weight,
+		"patrol_invalid_move_penalty": patrol_invalid_move_penalty,
+		"nfz_violation_penalty": nfz_violation_penalty,
+		"nfz_training": "penalize" if penalize_nfz_entry_in_simulation else "block",
+		"obstacle_collision_penalty": obstacle_collision_penalty,
+		"teammate_collision_penalty": teammate_collision_penalty,
+		"grid_size": Array([grid_manager.grid_size.x, grid_manager.grid_size.y, grid_manager.grid_size.z]),
+		"initial_free_voxels": grid_manager.total_traversable_cells,
+		"cell_size": grid_manager.cell_size,
+		"coverage_threshold": coverage_threshold,
+		"voxel_reward_weight": voxel_reward_weight,
+		"battery_seconds": drone.max_battery,
+		"flight_speed": navigator.flight_speed,
+		"scenario": sync.args.get("scenario", "standard"),
+		"world_seed": sync.args.get("env_seed", "1").to_int(),
+		"max_episode_timesteps": sync.max_episode_timesteps,
+		"macro_actions": sync.macro_actions,
+		"shared_episode": sync.shared_episode,
+		"max_accepted_actions_per_drone": max_episode_steps,
+		"action_repeat": sync.action_repeat,
+		"physics_ticks_per_second": Engine.physics_ticks_per_second,
+		"simulation_speed": Engine.time_scale,
+		"action_mode": action_mode,
+		"local_step_cells": LOCAL_STEP_CELLS if action_mode == "local_step" else 0,
+		"discrete_step_cells": grid_manager.octree_step_size if action_mode == "discrete" else 0,
+		"obstacles": obstacle_spawner.spawn_count,
+		"no_fly_zones": nfz_manager.num_zones,
+		"trajectory_waypoints": mpc_prediction_horizon,
+		"trajectory_execution_waypoints": mpc_execution_steps,
 	}
 
 
@@ -1849,7 +1880,18 @@ func reset() -> void:
 	_waypoint_aborted_due_to_hazard = false
 
 	actions_taken = 0
+	_policy_decisions = 0
+	_busy_policy_actions = 0
+	_rejected_moves = 0
+	_static_rejections = 0
+	_dynamic_rejections = 0
+	_hold_actions = 0
+	_started_moves = 0
+	_safety_aborts = 0
 	previous_coverage = 0.0
+	_previous_heat_integral = 0.0
+	_previous_team_heat_gain = 0.0
+	_previous_drone_heat_gain = 0.0
 	previous_discovered_voxels = 0
 
 	_cached_nfz_nodes.clear()
@@ -1975,53 +2017,14 @@ func _get_nfz_nodes_recursive(node: Node, found: Array) -> void:
 
 func _is_inside_any_nfz(pos: Vector3) -> bool:
 	for zone in _get_nfz_nodes():
-		if not is_instance_valid(zone):
-			continue
-
-		if zone.has_method("contains_position"):
-			if zone.contains_position(pos):
-				return true
-
-		if (
-			_has_property(zone, "min_altitude")
-			and _has_property(zone, "max_altitude")
-			and _has_property(zone, "polygon")
-		):
-			var min_altitude: float = float(zone.get("min_altitude"))
-			var max_altitude: float = float(zone.get("max_altitude"))
-			var polygon = zone.get("polygon")
-
-			if (
-				pos.y >= min_altitude
-				and pos.y <= max_altitude
-				and polygon is PackedVector2Array
-				and Geometry2D.is_point_in_polygon(
-					Vector2(pos.x, pos.z),
-					polygon
-				)
-			):
-				return true
-
+		if zone.contains_position(pos):
+			return true
 	return false
 
 
-func _get_relative_vector_to_nfz_aabb(
-	pos: Vector3,
-	zone: Node
-) -> Vector3:
-	if not is_instance_valid(zone):
-		return Vector3(999.0, 999.0, 999.0)
-
-	if not (
-		_has_property(zone, "polygon")
-		and _has_property(zone, "min_altitude")
-		and _has_property(zone, "max_altitude")
-	):
-		return Vector3(999.0, 999.0, 999.0)
-
-	var points = zone.get("polygon")
-
-	if not points is PackedVector2Array or points.is_empty():
+func _get_relative_vector_to_nfz_aabb(pos: Vector3, zone: NoFlyZone) -> Vector3:
+	var points := zone.polygon
+	if points.is_empty():
 		return Vector3(999.0, 999.0, 999.0)
 
 	var min_x: float = points[0].x
@@ -2039,8 +2042,8 @@ func _get_relative_vector_to_nfz_aabb(
 		clampf(pos.x, min_x, max_x),
 		clampf(
 			pos.y,
-			float(zone.get("min_altitude")),
-			float(zone.get("max_altitude"))
+			zone.min_altitude,
+			zone.max_altitude
 		),
 		clampf(pos.z, min_z, max_z)
 	)

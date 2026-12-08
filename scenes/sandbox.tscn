@@ -1,0 +1,71 @@
+[gd_scene load_steps=5 format=3 uid="uid://dtmcd7nyaik7f"]
+
+[ext_resource type="PackedScene" uid="uid://bhjj5yx5onpie" path="res://scenes/swarm_test.tscn" id="1_world"]
+[ext_resource type="Script" path="res://scenes/sandbox.gd" id="2_sandbox"]
+[ext_resource type="Script" path="res://scenes/sandbox_hud.gd" id="3_hud"]
+
+[sub_resource type="Environment" id="Environment_inspection"]
+background_mode = 1
+background_color = Color(0.1, 0.13, 0.16, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.76, 0.83, 0.9, 1)
+ambient_light_energy = 0.65
+
+[node name="Swarm Test" instance=ExtResource("1_world")]
+script = ExtResource("2_sandbox")
+rl_action_mode = "bounded_routes"
+
+[node name="Sync" parent="." index="0"]
+control_mode = 0
+action_repeat = 8
+interactive_training = true
+
+[node name="Swarm Controller" parent="." index="2"]
+num_drones = 1
+random_spawn = false
+default_spawn_position = Vector3(15.5, 6.5, 15.5)
+
+[node name="NoFlyZoneManager" parent="." index="4"]
+num_zones = 0
+
+[node name="DynamicCamera" parent="." index="5"]
+process_mode = 4
+
+[node name="WorldEnvironment" parent="." index="8"]
+environment = SubResource("Environment_inspection")
+
+[node name="GridManager" parent="." index="9"]
+sensor_shape = "cone"
+trail_refresh_seconds = 0.1
+
+[node name="Obstacles" parent="." index="10"]
+spawn_count = 0
+
+[node name="MultiViewContainer" parent="." index="11"]
+process_mode = 4
+visible = false
+
+[node name="SubViewport" parent="MultiViewContainer/View1" index="0"]
+render_target_update_mode = 0
+
+[node name="SubViewport" parent="MultiViewContainer/View2" index="0"]
+render_target_update_mode = 0
+
+[node name="SubViewport" parent="MultiViewContainer/View3" index="0"]
+render_target_update_mode = 0
+
+[node name="SubViewport" parent="MultiViewContainer/View4" index="0"]
+render_target_update_mode = 0
+
+[node name="CanvasLayer" parent="." index="12"]
+process_mode = 4
+visible = false
+
+[node name="InspectionCamera" type="Camera3D" parent="." index="14"]
+current = true
+fov = 52.0
+
+[node name="SandboxHUD" type="CanvasLayer" parent="." index="15"]
+process_mode = 3
+layer = 5
+script = ExtResource("3_hud")

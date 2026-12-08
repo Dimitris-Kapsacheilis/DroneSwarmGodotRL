@@ -1,0 +1,243 @@
+import argparse
+import csv
+from collections import defaultdict
+from copy import copy
+from pathlib import Path
+from statistics import mean
+
+import numpy as np
+import torch
+from stable_baselines3 import PPO
+from stable_baselines3.common.utils import set_random_seed
+from stable_baselines3.common.utils import check_for_correct_spaces
+
+from checkpoints import load_normalized_env
+from diagnostics import ACTION_COUNTS
+from run_records import append_settings, create_run, read_settings
+from train_sb3 import (
+    ACTION_METRICS, CATEGORICAL_MODES, ENV_OPTIONS, METRIC_NAMES, add_geometry_options, add_heat_options,
+    open_environment, validate_heat_options,
+)
+
+
+SAVED_OPTIONS = {"mpc_prediction_horizon": "trajectory_waypoints", "mpc_execution_steps": "trajectory_execution_waypoints"}
+LEGACY_PATROL_WEIGHTS = {
+    "patrol_heat_reward_weight": 100.0,
+    "patrol_team_gain_reward_weight": 0.0,
+    "patrol_drone_gain_reward_weight": 0.0,
+}
+
+
+def apply_recorded_options(args, world):
+    for option in (*ENV_OPTIONS, "speedup", "action_repeat", "macro_actions"):
+        if option != "scenario" and getattr(args, option) is None:
+            key = "simulation_speed" if option == "speedup" else SAVED_OPTIONS.get(option, option)
+            setattr(args, option, world.get(key, LEGACY_PATROL_WEIGHTS.get(option)))
+
+
+def predict_actions(model, obs, ready, action_space, deterministic):
+    if ready is None:
+        return model.predict(obs, deterministic=deterministic)[0]
+    actions = np.zeros((len(ready), *action_space.shape), dtype=action_space.dtype)
+    if ready.any():
+        actions[ready] = model.predict({key: value[ready] for key, value in obs.items()},
+                                       deterministic=deterministic)[0]
+    return actions
+
+
+def hold_action(positions, grid_size, action_size):
+    cells = np.floor(positions * grid_size).clip(0, grid_size - 1)
+    waypoint = (2 * cells / np.maximum(grid_size - 1, 1) - 1).astype(np.float32)
+    return np.tile(waypoint, (1, action_size // 3))
+
+
+def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
+    results = []
+    with open_environment(args) as env:
+        settings = env.venv.get_run_settings()[0]
+        if bool(settings.get("macro_actions")) != args.macro_actions:
+            raise RuntimeError("The simulation did not apply the requested decision mode.")
+        categorical_count = CATEGORICAL_MODES.get(settings.get("action_mode"))
+        grid_size = np.asarray(settings["grid_size"])
+        if model is not None:
+            env = load_normalized_env(checkpoint, env, training=False)
+            check_for_correct_spaces(env, model.observation_space, model.action_space)
+            set_random_seed(args.seed)
+        obs = env.reset()
+        rng = np.random.default_rng(args.seed)
+        episode_reward = np.zeros(env.num_envs)
+        ready = np.ones(env.num_envs, dtype=bool) if args.macro_actions else None
+        for _ in range(args.episodes * args.max_episode_timesteps):
+            if model is not None:
+                action = predict_actions(model, obs, ready, env.action_space, not args.stochastic)
+            elif baseline == "random":
+                count = env.num_envs if ready is None else int(ready.sum())
+                shape = (count, *env.action_space.shape)
+                if categorical_count is not None:
+                    action = rng.integers(0, categorical_count, size=shape, dtype=np.int64)
+                else:
+                    action = rng.uniform(-1, 1, size=shape).astype(np.float32)
+                if ready is not None:
+                    packed = np.zeros((env.num_envs, *env.action_space.shape), dtype=env.action_space.dtype)
+                    packed[ready] = action
+                    action = packed
+            elif categorical_count is not None:
+                action = np.full((env.num_envs, *env.action_space.shape), 6, dtype=np.int64)
+            elif settings.get("action_mode") == "local_step":
+                action = np.zeros((env.num_envs, 3), dtype=np.float32)
+            else:
+                action = hold_action(obs["obs"][:, :3], grid_size, env.action_space.shape[0])
+            obs, rewards, dones, infos = env.step(action)
+            episode_reward += rewards
+            if ready is not None:
+                ready = np.array([info["decision_ready"] for info in infos], dtype=bool) | dones
+            if not dones.all():
+                continue
+            info = infos[0]
+            metrics = {name: info[name] for name in METRIC_NAMES}
+            for name in dict.fromkeys((*ACTION_METRICS, *ACTION_COUNTS)):
+                metrics[name] = mean(agent[name] for agent in infos)
+            metrics["patrol_drone_heat_gain"] = mean(agent["patrol_drone_heat_gain"] for agent in infos)
+            results.append({
+                **metrics,
+                "termination_reason": info.get("termination_reason", "Unspecified"),
+                "time_limit": info.get("TimeLimit.truncated", False),
+                "mean_drone_return": float(episode_reward.mean()),
+            })
+            episode_reward.fill(0)
+            if len(results) >= args.episodes:
+                break
+    if len(results) != args.episodes:
+        raise RuntimeError("The simulation did not finish the expected episodes. Re-export the current project.")
+    summary = {key: mean(row[key] for row in results) for key in results[0] if key != "termination_reason"}
+    policy_label = baseline if model is None else "PPO sampled" if args.stochastic else "PPO deterministic"
+    mission_score = (
+        f"mean heat {summary['patrol_mean_heat_pct']:.2f}%, mean cold {summary['patrol_mean_cold_pct']:.2f}%"
+        if args.mission == "patrol" else f"coverage {summary['coverage_pct']:.2f}%"
+    )
+    print(f"[Eval] {args.scenario} seed {args.seed} | {policy_label} | {mission_score} | "
+          f"moves started {summary['started_move_pct']:.1f}% | "
+          f"ended: {', '.join(sorted({row['termination_reason'] for row in results}))}")
+    return {"settings": settings, "episodes": results, "mean": summary}
+
+
+def record_episodes(path, label, model, trial, episodes):
+    with path.open("a", encoding="utf-8", newline="") as file:
+        for number, row in enumerate(episodes, 1):
+            entry = {"scenario": trial.scenario, "seed": trial.seed, "episode": number,
+                     "policy": label, "checkpoint": model or "", "nfz_training": trial.nfz_training, **row}
+            writer = csv.DictWriter(file, fieldnames=entry)
+            if file.tell() == 0:
+                writer.writeheader()
+            writer.writerow(entry)
+
+
+def aggregate(episodes):
+    fields = ("mean_drone_return", "patrol_mean_heat_pct", "patrol_mean_cold_pct", "coverage_pct",
+              "episode_timesteps", "time_limit", "hit_nfz", "hit_obstacle", "hit_teammate",
+              "patrol_team_heat_gain", "patrol_drone_heat_gain")
+    return {"episodes": len(episodes), **{key: mean(row[key] for row in episodes) for key in fields}}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Evaluate a policy on seeded swarm scenarios.")
+    executable = parser.add_mutually_exclusive_group(required=True)
+    executable.add_argument("--godot_path")
+    executable.add_argument("--env_path")
+    policy = parser.add_mutually_exclusive_group(required=True)
+    policy.add_argument("--model", nargs="+", help="One or more trusted SB3 checkpoints to compare.")
+    policy.add_argument("--idle", action="store_true")
+    policy.add_argument("--random", action="store_true", help="Evaluate a seeded uniform random policy.")
+    parser.add_argument("--compare_idle", action="store_true", help="Evaluate a checkpoint and idle reference on the same trials.")
+    parser.add_argument("--compare_random", action="store_true", help="Evaluate a seeded random reference on the same trials.")
+    parser.add_argument("--stochastic", action="store_true", help="Sample the policy instead of using deterministic actions.")
+    parser.add_argument("--match_run", type=Path, help="Reuse effective settings from a training run directory.")
+    parser.add_argument("--mission", choices=("coverage", "patrol"))
+    parser.add_argument("--sensor_shape", choices=("auto", "legacy", "box", "cone"))
+    parser.add_argument("--macro_actions", action="store_true", default=None)
+    add_heat_options(parser)
+    add_geometry_options(parser)
+    parser.add_argument("--scenarios", choices=("open", "standard", "cluttered"), nargs="+")
+    parser.add_argument("--seeds", type=int, nargs="+", default=(101, 202))
+    parser.add_argument("--episodes", type=int, default=2)
+    parser.add_argument("--max_episode_timesteps", type=int)
+    parser.add_argument("--action_repeat", type=int)
+    parser.add_argument("--speedup", type=int)
+    parser.add_argument("--port", type=int, default=11008)
+    parser.add_argument("--viz", action="store_true")
+    parser.set_defaults(n_parallel=1, scenario=None)
+    args = parser.parse_args()
+    if args.match_run:
+        try:
+            worlds = read_settings(args.match_run / "parameters.txt", "Godot").get("worlds", [])
+            if not worlds:
+                parser.error("--match_run needs a training record with effective Godot world settings")
+            apply_recorded_options(args, worlds[0])
+            if args.scenarios is None and worlds[0].get("scenario"):
+                args.scenarios = [worlds[0]["scenario"]]
+        except (OSError, ValueError) as error:
+            parser.error(f"Cannot read run settings: {error}")
+    if args.mission is None:
+        parser.error("Provide --mission or --match_run")
+    if args.scenarios is None:
+        args.scenarios = ["open", "standard", "cluttered"]
+    for key, default in (("max_episode_timesteps", 1200), ("action_repeat", 1), ("speedup", 4), ("nfz_training", "block")):
+        if getattr(args, key) is None:
+            setattr(args, key, default)
+    if min(args.episodes, args.max_episode_timesteps, args.action_repeat, args.speedup) < 1:
+        parser.error("Episode count, episode cap, action repeat, and speedup must be positive")
+    validate_heat_options(parser, args)
+    if args.compare_idle and not args.model:
+        parser.error("--compare_idle requires --model")
+    if args.compare_random and not (args.model or args.idle):
+        parser.error("--compare_random requires --model or --idle")
+    if args.stochastic and not args.model:
+        parser.error("--stochastic requires --model")
+    torch.set_num_threads(1)
+    models = [(str(Path(path).resolve()), PPO.load(path, device="cpu")) for path in (args.model or [])]
+    if args.macro_actions is None:
+        args.macro_actions = any(getattr(model, "uses_macro_actions", False) for _, model in models)
+    if any(getattr(model, "uses_macro_actions", False) != args.macro_actions for _, model in models):
+        parser.error("All checkpoints must use the same decision mode as the evaluation environment")
+    directory, record = create_run("training/runs/evaluation", args.mission, args)
+    report = directory / "results.txt"
+    episode_csv = directory / "episodes.csv"
+    primary = "PPO sampled" if args.stochastic else "PPO deterministic"
+    trials = [(f"{primary}: {Path(path).name}", path, model) for path, model in models]
+    if args.idle or args.compare_idle:
+        trials.append(("idle", None, None))
+    if args.random or args.compare_random:
+        trials.append(("random", None, None))
+    totals = defaultdict(list)
+    for scenario in args.scenarios:
+        for seed in args.seeds:
+            trial = copy(args)
+            trial.scenario = scenario
+            trial.seed = seed
+            label = f"{scenario}, seed {seed}"
+            results = []
+            for policy_name, path, model in trials:
+                if path:
+                    print(f"[Checkpoint] {path}", flush=True)
+                result = evaluate_scenario(trial, model, path, policy_name)
+                append_settings(report, f"{label} / {path or policy_name}", result)
+                record_episodes(episode_csv, policy_name, path, trial, result["episodes"])
+                totals[scenario, path or policy_name].extend(result["episodes"])
+                results.append(result)
+            for (policy_name, path, _), result in zip(trials, results):
+                if path is None:
+                    continue
+                for (reference, reference_path, _), comparison in zip(trials, results):
+                    if reference_path is None:
+                        append_settings(report, f"{label} / {path} minus {reference}", {
+                            key: value - comparison["mean"][key] for key, value in result["mean"].items()
+                        })
+    for (scenario, policy), episodes in totals.items():
+        summary = aggregate(episodes)
+        append_settings(directory / "summary.txt", f"{scenario} / {policy}", summary)
+    append_settings(record, "Outcome", {"status": "complete", "report": report.resolve()})
+    print(f"Results: {report.resolve()}")
+
+
+if __name__ == "__main__":
+    main()

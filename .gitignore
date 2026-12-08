@@ -1,6 +1,7 @@
 # Godot 4+ specific ignores
 .godot/
 .nomedia
+.DS_Store
 
 # Godot-specific ignores
 .import/
@@ -22,7 +23,12 @@ __pycache__/
 training/logs/
 training/models/
 training/exports/
+training/runs/*
+!training/runs/.gdignore
+logs/*
+!logs/.gdignore
+exports/*
+!exports/.gdignore
 
 # Ignore the Python virtual environment
 venv/
-.venv/

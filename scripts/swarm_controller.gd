@@ -34,7 +34,15 @@ func _ready() -> void:
 		push_error("Assign your drone.tscn!")
 		return
 
-	for i in range(num_drones):
+	set_drone_count(num_drones)
+
+func set_drone_count(count: int) -> void:
+	num_drones = maxi(count, 1)
+	while drones.size() > num_drones:
+		var removed: Drone = drones.pop_back()
+		remove_child(removed)
+		removed.queue_free()
+	for i in range(drones.size(), num_drones):
 		var drone: Drone = drone_packed_scene.instantiate()
 		drone.name = "Drone_" + str(i)
 		drone.drone_id = i
@@ -47,25 +55,26 @@ func _ready() -> void:
 	if not drones.is_empty():
 		current_leader = drones[0]
 
-func trigger_swarm_failure(reason: String = "", agent_actions: int = -1) -> void:
-	if not swarm_failed:
-		last_failure_reason = reason
-		var coverage_val := 0.0
-		if is_instance_valid(grid_manager) and grid_manager.has_method("get_coverage_percentage"):
-			coverage_val = grid_manager.get_coverage_percentage()
-
-		var total_actions := 0
-		if agent_actions >= 0:
-			total_actions = agent_actions
-		else:
-			for d in drones:
-				if is_instance_valid(d):
-					var nav = d.get_node_or_null("Navigator")
-					if is_instance_valid(nav) and "actions_taken" in nav:
-						total_actions += nav.actions_taken
-
-		print("PID: ", OS.get_process_id(), " [SWARM TERMINATION] -> Reason: %s | Final Coverage: %.2f%% | Total Actions: %d" % [reason, coverage_val, total_actions])
-		swarm_failed = true
+func trigger_swarm_failure(reason: String = "", _agent_actions: int = -1) -> void:
+	if swarm_failed:
+		return
+	last_failure_reason = reason
+	swarm_failed = true
+	var sync := get_node_or_null("../Sync")
+	if sync and sync.connected:
+		return # Python logs the finished training transition with accurate episode counters.
+	if grid_manager is GridManager:
+		grid_manager.flush_patrol_time()
+		var summary := "[Episode] %s | Coverage %.2f%%" % [reason, grid_manager.get_coverage_percentage()]
+		if grid_manager.is_patrol():
+			var heat = grid_manager.patrol_heat
+			var mean_heat := 100.0 * float(heat.score_integral) / maxf(heat.elapsed, 0.001)
+			summary += " | Heat %.1f (%.2f%%) | Mean heat %.2f%% | Mean cold %.2f%%" % [
+				heat.total_heat, heat.heat_percent, mean_heat, heat.mean_cold_percent()
+			]
+		print(summary)
+	else:
+		print("[Episode] ", reason)
 
 func reset_environment() -> void:
 	swarm_failed = false

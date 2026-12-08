@@ -1,7 +1,9 @@
 # hud.gd
 extends Control
 
-@onready var coveragetext: Label = get_node_or_null("Coverage")
+@onready var coverage_text: Label = $MissionStats/Coverage
+@onready var heat_text: Label = $MissionStats/Heat
+@onready var heat_score_text: Label = $MissionStats/HeatScore
 @onready var camera_mode_text: Label = get_node_or_null("CameraMode")
 @onready var grid_manager = get_node_or_null("/root/Swarm Test/GridManager")
 
@@ -41,9 +43,17 @@ func _ready() -> void:
 	_setup_layout_dropdown()
 
 func _process(_delta: float) -> void:
-	# Update coverage text
-	if grid_manager != null and coveragetext != null:
-		coveragetext.text = "%.2f%%" % grid_manager.get_coverage_percentage()
+	if grid_manager != null:
+		var patrol: bool = grid_manager.is_patrol()
+		coverage_text.visible = true
+		heat_text.visible = patrol
+		heat_score_text.visible = patrol
+		if patrol:
+			coverage_text.text = "Warm voxels %.2f%%" % grid_manager.get_warm_voxel_percentage()
+			heat_text.text = "Patrol heat %.2f%%" % grid_manager.patrol_heat.heat_percent
+			heat_score_text.text = "Heat %.1f / %d free" % [grid_manager.patrol_heat.total_heat, grid_manager.total_traversable_cells]
+		else:
+			coverage_text.text = "Coverage %.2f%%" % grid_manager.get_coverage_percentage()
 
 	# Dynamically register drone checkboxes as drones spawn
 	_sync_drone_checkboxes()
@@ -156,6 +166,11 @@ func _setup_trail_toggle_ui() -> void:
 
 func _sync_drone_checkboxes() -> void:
 	if trail_toggles_container == null or grid_manager == null:
+		return
+	var patrol: bool = grid_manager.is_patrol()
+	if master_all_checkbox:
+		master_all_checkbox.text = "Heat Map" if patrol else "All Trails"
+	if patrol:
 		return
 
 	var drones = get_tree().get_nodes_in_group("drones")

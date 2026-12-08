@@ -1,0 +1,117 @@
+import csv
+import json
+from statistics import mean
+
+import numpy as np
+from gymnasium import spaces
+from stable_baselines3.common.callbacks import BaseCallback
+
+
+ACTION_COUNTS = (
+    "policy_decisions", "started_moves", "hold_actions", "busy_actions",
+    "rejected_moves", "static_rejections", "dynamic_rejections", "safety_aborts",
+)
+EPISODE_STATE = (
+    "episode_timesteps", "simulated_seconds",
+    "coverage_pct", "patrol_heat_score", "patrol_heat_pct", "patrol_mean_heat_pct", "patrol_mean_cold_pct",
+    "patrol_team_heat_gain",
+)
+EPISODE_FIELDS = (
+    "agent_transitions", "world", "episode", "scenario", "mission", "action_mode",
+    "termination_reason", "mean_drone_return", *EPISODE_STATE,
+    *ACTION_COUNTS, "patrol_drone_heat_gains",
+)
+
+
+class TrainingDiagnostics(BaseCallback):
+    def __init__(self, path, worlds, log_every, rollout_keys):
+        super().__init__()
+        self.path = path
+        self.worlds = worlds
+        self.log_every = log_every
+        self.rollout_keys = rollout_keys
+        self.episodes = [0] * len(worlds)
+
+    def _on_training_start(self):
+        with self.path.open("w", encoding="utf-8", newline="") as handle:
+            csv.DictWriter(handle, fieldnames=EPISODE_FIELDS).writeheader()
+
+    def _on_step(self):
+        infos = self.locals["infos"]
+        agents_per_world = len(infos) // len(self.worlds)
+        for index, world in enumerate(self.worlds):
+            group = infos[index * agents_per_world:(index + 1) * agents_per_world]
+            if not all("episode" in info for info in group):
+                continue
+            if world.get("mission") == "patrol":
+                for info in group:
+                    # SB3's coverage success rate has no meaning in patrol.
+                    info.pop("is_success", None)
+            self.episodes[index] += 1
+            self._write_episode(index, world, group)
+        return True
+
+    def _write_episode(self, index, world, group):
+        first = group[0]
+        row = dict(
+            agent_transitions=self.num_timesteps, world=index + 1, episode=self.episodes[index],
+            scenario=world.get("scenario", ""), mission=world.get("mission", ""),
+            action_mode=world.get("action_mode", ""),
+            termination_reason=first.get("termination_reason") or (
+                "Time limit" if first.get("TimeLimit.truncated") else "Unspecified"
+            ),
+            mean_drone_return=mean(info["episode"]["r"] for info in group),
+        )
+        row.update({key: first.get(key, 0) for key in EPISODE_STATE})
+        row.update({key: sum(info.get(key, 0) for info in group) for key in ACTION_COUNTS})
+        gains = [info.get("patrol_drone_heat_gain", 0) for info in group]
+        row["patrol_drone_heat_gains"] = json.dumps(gains)
+        with self.path.open("a", encoding="utf-8", newline="") as handle:
+            csv.DictWriter(handle, fieldnames=EPISODE_FIELDS).writerow(row)
+
+        if self.log_every and self.episodes[index] % self.log_every == 0:
+            parts = [
+                f"[Episode {row['episode']} / world {row['world']}] {row['termination_reason']}",
+                f"{row['episode_timesteps']} steps ({row['simulated_seconds']:.1f} s sim)",
+                f"mean return {row['mean_drone_return']:.2f}",
+            ]
+            if row["mission"] == "patrol":
+                parts.extend([
+                    f"heat {row['patrol_heat_score']:.1f} ({row['patrol_heat_pct']:.2f}%)",
+                    f"mean heat {row['patrol_mean_heat_pct']:.2f}%",
+                    f"mean cold {row['patrol_mean_cold_pct']:.2f}%",
+                    f"heat added {row['patrol_team_heat_gain']:.1f} (by drone: {', '.join(f'{gain:.1f}' for gain in gains)})",
+                ])
+            parts.extend([
+                f"coverage {row['coverage_pct']:.2f}%",
+                f"decisions {row['policy_decisions']}: {row['started_moves']} started, "
+                f"{row['busy_actions']} busy, {row['hold_actions']} hold",
+                f"rejections {row['rejected_moves']} ({row['static_rejections']} static, "
+                f"{row['dynamic_rejections']} dynamic), aborts {row['safety_aborts']}",
+            ])
+            self.logger.log(" | ".join(parts))
+
+    def _on_rollout_end(self):
+        failures = [episode["hit_nfz"] for episode in self.model.ep_info_buffer if "hit_nfz" in episode]
+        if failures:
+            self.logger.record("rollout/nfz_violation_pct", 100.0 * float(np.mean(failures)))
+        for key in self.rollout_keys:
+            values = [episode[key] for episode in self.model.ep_info_buffer if key in episode]
+            if values:
+                self.logger.record(f"rollout/{key}", float(np.mean(values)))
+        actions = self.model.rollout_buffer.actions
+        space = self.model.action_space
+        if isinstance(space, spaces.Box):
+            clipped = (actions < space.low) | (actions > space.high)
+            self.logger.record("actions/clipped_component_pct", 100.0 * float(clipped.mean()))
+            self.logger.record("actions/clipped_first_xyz_pct", 100.0 * float(clipped[..., :3].mean()))
+        else:
+            count = int(space.n if isinstance(space, spaces.Discrete) else space.nvec[0])
+            for index in range(count):
+                self.logger.record(f"actions/discrete_{index}_pct", 100.0 * float((actions == index).mean()),
+                                   exclude=("stdout", "log"))
+
+    def _on_training_end(self):
+        if self.logger.name_to_value:
+            self.logger.record("time/total_timesteps", self.num_timesteps)
+            self.logger.dump(self.num_timesteps)

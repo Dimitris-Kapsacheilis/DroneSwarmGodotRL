@@ -111,7 +111,7 @@ func instantiate_zone(rect: Rect2) -> void:
 	zones.append(zone)
 
 # Marks all cells inside NFZs as blocked in GridManager
-func populate_blocked_cells(grid_manager: Node3D) -> void:
+func populate_blocked_cells(grid_manager: GridManager) -> void:
 	if not is_instance_valid(grid_manager):
 		return
 
@@ -120,7 +120,7 @@ func populate_blocked_cells(grid_manager: Node3D) -> void:
 		if not is_instance_valid(zone) or zone.is_queued_for_deletion():
 			continue
 
-		var points = zone.polygon
+		var points := PackedVector2Array(zone.polygon)
 		if points.is_empty():
 			continue
 
@@ -134,9 +134,9 @@ func populate_blocked_cells(grid_manager: Node3D) -> void:
 		var max_coord = grid_manager.world_to_grid(Vector3(max_x, zone.max_altitude, max_z))
 
 		for x in range(clampi(min_coord.x, 0, grid_size.x - 1), clampi(max_coord.x + 1, 0, grid_size.x)):
-			for y in range(clampi(min_coord.y, 0, grid_size.y - 1), clampi(max_coord.y + 1, 0, grid_size.y)):
-				for z in range(clampi(min_coord.z, 0, grid_size.z - 1), clampi(max_coord.z + 1, 0, grid_size.z)):
-					var coord = Vector3i(x, y, z)
-					var world_p = grid_manager.grid_to_world(coord)
-					if Geometry2D.is_point_in_polygon(Vector2(world_p.x, world_p.z), points):
-						grid_manager.blocked_cells[coord] = true
+			for z in range(clampi(min_coord.z, 0, grid_size.z - 1), clampi(max_coord.z + 1, 0, grid_size.z)):
+				var world_p := grid_manager.grid_to_world(Vector3i(x, 0, z))
+				if not Geometry2D.is_point_in_polygon(Vector2(world_p.x, world_p.z), points):
+					continue
+				for y in range(clampi(min_coord.y, 0, grid_size.y - 1), clampi(max_coord.y + 1, 0, grid_size.y)):
+					grid_manager.nfz_cells[Vector3i(x, y, z)] = true

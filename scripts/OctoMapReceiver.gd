@@ -38,7 +38,8 @@ func _ready() -> void:
 
 	print("OctoMap receiver listening on port ", listen_port)
 
-	_create_voxel_renderer()
+	if DisplayServer.get_name() != "headless":
+		_create_voxel_renderer()
 
 
 func _create_voxel_renderer() -> void:
@@ -134,7 +135,7 @@ func _render_complete_map() -> void:
 	_render_voxels(voxels)
 	has_complete_map = true
 
-	if not camera_initialized:
+	if multimesh != null and not camera_initialized:
 		_frame_camera()
 
 	print(
@@ -147,7 +148,8 @@ func _render_complete_map() -> void:
 
 func _render_voxels(voxels: Array[Dictionary]) -> void:
 
-	multimesh.instance_count = voxels.size()
+	if multimesh != null:
+		multimesh.instance_count = voxels.size()
 
 	var first := true
 	var bounds := AABB()
@@ -164,8 +166,9 @@ func _render_voxels(voxels: Array[Dictionary]) -> void:
 			position
 		)
 
-		multimesh.set_instance_transform(i, transform)
-		multimesh.set_instance_color(i, voxel_color)
+		if multimesh != null:
+			multimesh.set_instance_transform(i, transform)
+			multimesh.set_instance_color(i, voxel_color)
 
 		var voxel_bounds := AABB(
 			position - Vector3.ONE * size * 0.5,

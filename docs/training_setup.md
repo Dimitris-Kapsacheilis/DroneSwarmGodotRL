@@ -1,40 +1,93 @@
 # Training Setup
 
-## Install
+See [First Patrol Run](first_patrol_run.md) for a complete PowerShell workflow and a paired comparison against the stationary reference.
 
-Open the project once in Godot 4.3 so it can import the project assets. The main scene already contains the Godot RL Agents Sync node. Use Python 3.11 for the verified setup.
+## Launch And Record
 
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r training\requirements.txt
-```
-
-## Run From Source
-
-Pass the path to your Godot editor executable. This starts Godot headlessly and trains one PPO policy across the three drone controllers.
+Use Python 3.11 and Godot 4.3. See the [README](../README.md) for installation. From PowerShell:
 
 ```powershell
-.\.venv\Scripts\python.exe training\train_sb3.py --godot_path C:\path\to\godot.exe --n_steps 8 --timesteps 24 --save_model_path training\models\smoke.zip
+$godot = "C:\path\to\godot.exe"
+$python = ".\.venv\Scripts\python.exe"
+& .\training\Start-Patrol.ps1 -GodotPath $godot -Steps 500000
+& $python training\train_sb3.py --godot_path $godot --mission coverage --sensor_shape box --timesteps 500000
+.\.venv\Scripts\tensorboard.exe --logdir training\runs
 ```
 
-For a longer run, omit `--n_steps 8` and set your training budget with `--timesteps`. Use a distinct `--experiment_name` and `--save_model_path` for each run. Stable-Baselines3 counts one transition per drone, so 24 timesteps correspond to eight shared simulation steps with three drones.
+Each launch gets a unique directory. `parameters.txt` records the seed, CLI options, package versions, Git revision, effective settings reported by Godot, and PPO hyperparameters. `episodes.monitor.csv` records each drone's return, episode length, coverage, patrol heat, and termination metrics. A swarm episode contributes three rows. Use `-ResumeFrom` in the patrol launcher or `--resume_model_path` in Python to continue a checkpoint. Keep the action and observation layouts compatible. If you change the mission settings, treat it as a new experiment.
+
+`train_sb3.py` defaults to `--ppo_preset large` for fresh models. It matches the older trainer's separate 512×512 policy and value networks, 2,048 rollout steps per agent, 2,048 minibatch size, four update epochs, entropy coefficient 0.015, and learning rate decay from 0.0001 to 0.00001. Use `--ppo_preset small` for the previous lightweight configuration. `--n_steps` overrides the preset for short smoke runs. The trainer records the effective settings. Resume preserves the checkpoint's architecture and training settings.
+
+The large preset normalizes observations and rewards while logging raw episode returns. Best, periodic, interrupted, and final checkpoints embed their saved normalization statistics. The trainer and evaluator also recognize matching older `*_vec_normalize.pkl` sidecars. Keep the sidecar with an older checkpoint. Evaluation and replay freeze the saved statistics. ONNX exports from the new trainer include observation normalization.
+
+The rollout table includes `busy_action_pct` (policy decisions ignored while a drone was already following a path), `rejected_moves`, and `safety_aborts`. For a fair preset comparison, keep scenario, seeds, action repeat, waypoint settings, and training budget fixed. Compare held-out heat, cold time, and failures alongside return. A larger network does not guarantee improvement.
+
+Patrol's raw return combines maintained team heat over time, incremental heat added by the team, and the drone's share of that gain. See [the reward definition](rl_interface.md#missions). Final heat points are a snapshot, not the reward. Don't compare raw returns across different reward weights or episode caps; compare heat, coverage, and failures on the same held-out maps.
+
+## Run Diagnostics
+
+`train_sb3.py` defaults to `--device auto`, which uses CUDA when PyTorch can see it. Use `--device cuda` to require CUDA or `--device cpu` to compare throughput. The device controls the PPO policy and updates, not the Godot simulation.
+
+## Decision-Based PPO
+
+On this Windows checkout, the launcher can run from any PowerShell starting directory:
 
 ```powershell
-.\.venv\Scripts\tensorboard.exe --logdir training\logs\sb3
+& "$env:USERPROFILE\Documents\GitHub\DroneSwarmGodotRL\training\Start-Patrol.ps1"
 ```
 
-## Replay And Check
+It uses the project venv and `Documents\godot.exe`, and launches the standard patrol map with bounded routes, macro PPO, CUDA and 50,000 decisions. The launcher defaults to terminal penalties on simulated NFZ entry; pass `-BlockNfz` to prevent entry. Common switches: `-Smoke` for a quick check, `-Render` to open the Godot window, `-Steps 100000` for a different budget, and `-Port 49189` if the default port is busy. `-GodotPath` and `-Device cpu` override the executable and device. The launcher leaves your working directory unchanged.
+
+Team patrol defaults to `-HeatDecaySeconds 300 -EpisodeTicks 5400` (90 simulated seconds at repeat 1) and `-Gamma 0.997` per sync tick. Use `-HeatRewardWeight`, `-TeamGainRewardWeight`, and `-DroneGainRewardWeight` to tune the reward components. Set the gain weights to zero for a maintained-heat-only comparison. With `-ResumeFrom`, the launcher uses `-ResumeLearningRate 0.00005` by default, preserves the saved decision count and weights, and starts the new run's rolling episode statistics from scratch.
+
+Add `--macro_actions` to use the custom collector in `training/macro_ppo.py` with the usual SB3 PPO optimizer. It supports one launched Godot world with shared episodes and a positive episode cap. Train a fresh checkpoint or resume one from the same collector. Existing tick-based runs remain unchanged.
+
+The policy samples only for idle drones. A hold or rejected move lasts one sync tick. A started move lasts until that drone is ready again, or until a shared reset ends it. With several execution waypoints, the full batch is one action. Rewards accumulate as `r0 + gamma*r1 + ...`; continuation and GAE use `gamma^duration` and `(gamma*lambda)^duration` respectively, with both constants defined per sync tick. Shared resets and time limits end the finite episode without bootstrapping from the next reset or an unfinished route. The collector finishes the current episode before a PPO update to keep samples on-policy. Macro mode uses raw rewards with the existing observation normalization when enabled by the preset.
+
+`--timesteps` counts completed drone decisions in macro mode. The per-episode cap still counts sync ticks (each has `--action_repeat` physics ticks). Smaller repeats give timely decisions but generate more physics/bridge traffic. In `progress.csv`, compare `macro/sync_ticks`, `macro/decisions`, `macro/mean_duration_ticks`, and `macro/skipped_busy_samples`. To avoid separately sampling unused trajectory coordinates, pair macro mode with `bounded_routes`; with `--mpc_execution_steps 1` each selection ends after one waypoint.
+
+The `[Environment]` line logs the actual mission and controller. A seven-action run must show `controller=discrete | actions MultiDiscrete([7])`. An experiment name does not select a controller.
+
+- `parameters.txt`: launch options, effective world and PPO settings, versions, seed, and outcome.
+- `swarm_episodes.csv`: one row per world episode, with reason, simulation time, raw mean drone return, coverage, final heat points and percent, mean heat and cold, and summed action outcomes. `patrol_team_heat_gain` sums new and restored heat; `patrol_drone_heat_gains` lists the shares in drone order. These are cumulative points, not the current snapshot. `policy_decisions` includes holds, busy commands and rejections. An abort or a failed later waypoint can follow a move that already started.
+- `episodes.monitor.csv`: one row per drone per episode with its own rewards and action counts. Shared mission metrics repeat across drones.
+- `progress.csv`, `log.txt`, and TensorBoard events: rollout and PPO statistics, including optimizer KL, learning rate, entropy and explained variance. The CSV and TensorBoard include action frequencies for discrete policies or the percentage of continuous action components clipped to the environment bounds. `train/clip_fraction` is a different metric: PPO probability-ratio clipping during optimization. The last row may contain only the final optimizer update.
+- `godot.log`: engine warnings and errors when starting the local project with `--godot_path`. Use `--episode_log_every 10` to print every tenth episode, or `0` to keep episode summaries in CSV only.
+
+`best_model.zip` is selected by sampled training return. Run `evaluate.py` without `--stochastic` for deterministic checkpoint selection. Then repeat with `--stochastic` and the same seeds to diagnose whether noise is doing most of the useful exploration. A large sampled-vs-deterministic gap is a warning, not a reason to compare the sampled policy against the deterministic one as if they were the same evaluation.
+
+`--timesteps` sets the training budget in agent transitions (completed drone actions with macro PPO). PPO may round up to finish a rollout. `--max_episode_timesteps` caps shared sync ticks, including ticks while drones are in transit. The patrol launcher sets 5,400; the plain Godot default remains 1,200. Use `0` only with the tick-based trainer to disable that cap. Battery and other terminal conditions still apply.
+
+## Tune The Planner
+
+The default is 20 predicted waypoints and up to 3 executed before replanning. For a smaller first patrol experiment, try 6 predictions and 1 execution in the open scenario. Fewer predicted coordinates give PPO a smaller action space to explore.
 
 ```powershell
-.\.venv\Scripts\python.exe training\train_sb3.py --godot_path C:\path\to\godot.exe --resume_model_path training\models\smoke.zip --inference --viz --timesteps 300
-.\.venv\Scripts\python.exe training\check_env.py --godot_path C:\path\to\godot.exe
+& $python training\train_sb3.py --godot_path $godot --mission patrol --scenario open --cone_length_voxels 5 --mpc_prediction_horizon 6 --mpc_execution_steps 1
 ```
 
-The regression check exercises seeded resets, idle flight, and consecutive terminal episodes. The smoke checkpoint verifies the training loop. Evaluate coverage and failure rates across several seeds before judging a policy.
+Set both counts on the swarm scene root for editor runs. Training and evaluation accept the same flags. Keep the prediction horizon fixed when resuming or evaluating a checkpoint, since it sets the input and output sizes. Use the same execution count and cone depth for a comparable evaluation.
+
+## Verify A Checkpoint
+
+Paste these commands from any PowerShell directory. Replace the run name with the folder name printed when training started:
+
+```powershell
+$test = "$env:USERPROFILE\Documents\GitHub\DroneSwarmGodotRL\training\Test-Patrol.ps1"
+& $test -Run RUN_NAME -CompareRandom
+& $test -Run RUN_NAME -Render
+```
+
+The launcher reads the effective Godot settings from the training record, including scenario, action mode, macro readiness, prediction horizon, sensor geometry, episode cap, reward weights and NFZ mode. Old records without gain bonuses replay with those bonuses off. To compare a fine-tuned model with its source checkpoint under the new conditions, use the new run for `-Run` and pass both the new checkpoint and the full path to the older checkpoint in `-Checkpoints`. Headless defaults to one episode each on seeds 101, 202, 303, 404 and 505; rendered mode defaults to one episode on seed 101. Add `-Scenarios standard,cluttered` for separate standard and harder map results, `-CompareIdle` for a stationary reference, or `-Stochastic` for a separate sampled-policy evaluation. Open maps have no hazards; cluttered maps request six obstacles and three NFZs. Close training first or pass a different `-Port`.
+
+With no `-Checkpoints`, the launcher uses `final_model.zip`, `interrupted_model.zip`, or `best_model.zip`, in that order. Pass `-Checkpoints interrupted_model.zip,best_model.zip` to compare the last saved policy of a stopped run with its training-return best. For a completed run, substitute `final_model.zip` for `interrupted_model.zip`.
+
+Each evaluation saves `summary.txt` (aggregate by checkpoint and scenario), `episodes.csv` (one row per episode), `results.txt` (effective settings, trials and paired baseline differences) and `parameters.txt` under `training/runs/evaluation/<run>/`. For patrol, compare mean heat over the episode, mean cold percentage, and how often the swarm reached the time limit vs. failed early. Keep the episode cap, NFZ mode, and seeds fixed. Check per-seed improvements and compare an early checkpoint as well as random: beating random alone does not establish that the policy improved during training. For coverage, compare coverage and episode outcomes instead. A run with NFZ blocking cannot demonstrate learned avoidance from entry penalties. `-NfzMode penalize` can test unblocked behavior in Godot; report it as a different evaluation condition.
+
+For a stronger result, use separate seed lists for checkpoint selection and final reporting, and keep the final list untouched while tuning. A scripted patrol is a stronger practical reference than idle or random.
 
 ## Other Launch Modes
 
-- For editor training, start the Python trainer first with both executable flags omitted. Then press Play in Godot. The default editor connection uses port `11008`.
-- For parallel worlds, export a fresh build and pass `--env_path` and `--n_parallel`. Keep the exported executable and its PCK together. Use a path without spaces when launching an export via the vendored Python wrapper.
-- Use `--resume_model_path` by itself to continue training a checkpoint from this entrypoint. Optional ONNX export uses `--onnx_export_path`.
-- The masked PPO scripts require a discrete action space. This scene exposes continuous trajectory actions.
+- In the editor, choose **GridManager → Mission** and **Sync → Max Episode Timesteps** on the swarm scene. Leave **Use AirSim Bridge** off on the launch scene, start the trainer with both executable flags omitted, then press Play.
+- For parallel worlds, export a fresh build and use `--env_path` with `--n_parallel`. Keep the executable and PCK together. Use a path without spaces for exported builds launched through the Godot RL Python wrapper.
+- For a regression check, run `python training/check_env.py --godot_path PATH_TO_GODOT`. It checks coverage accounting, patrol sensor geometry, decay, reheating, and reset behavior.

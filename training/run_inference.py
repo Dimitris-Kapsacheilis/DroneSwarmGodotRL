@@ -4,9 +4,9 @@ import time
 import numpy as np
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env.vec_monitor import VecMonitor
-from stable_baselines3.common.vec_env.vec_normalize import VecNormalize
 
 from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
+from checkpoints import load_normalized_env
 from train_sb3 import EpisodeMetrics
 
 
@@ -20,45 +20,6 @@ def parse_args():
     parser.add_argument("--max_episode_steps", default=1000, type=int, help="Force reset after N steps")
     parser.add_argument("--deterministic", action="store_true", default=True, help="Use deterministic policy actions")
     return parser.parse_args()
-
-
-def load_vec_normalize_safely(env, model_zip_path: pathlib.Path):
-    """
-    Attempts to load VecNormalize statistics. If dimensions do not match
-    (e.g., Godot observation space changed), it gracefully falls back without crashing.
-    """
-    norm_candidates = [
-        model_zip_path.parent / f"{model_zip_path.stem}_vec_normalize.pkl",
-        model_zip_path.parent / "best_model_vec_normalize.pkl",
-        model_zip_path.parent / "final_model_vec_normalize.pkl",
-        model_zip_path.parent / "best_vec_normalize.pkl",
-    ]
-
-    norm_path = next((p for p in norm_candidates if p.exists()), None)
-
-    if norm_path is None:
-        print("[INFO] No VecNormalize statistics file found. Running with unnormalized observations.")
-        return env
-
-    try:
-        # Attempt standard load
-        loaded_env = VecNormalize.load(str(norm_path), env)
-        loaded_env.training = False
-        loaded_env.norm_reward = False
-        print(f"[INFO] Successfully loaded VecNormalize statistics from: {norm_path}")
-        return loaded_env
-    except AssertionError as e:
-        print(f"\n[WARNING] Observation dimension mismatch in {norm_path.name}:")
-        print(f"          {e}")
-        print("          This happens when the Godot binary observation size was updated after this checkpoint.")
-        print("          -> Falling back to dynamic VecNormalize (inference mode).\n")
-
-        # Create fresh VecNormalize wrapper matching the new environment dimensions
-        fallback_env = VecNormalize(env, norm_obs=True, norm_reward=False, training=False)
-        return fallback_env
-    except Exception as e:
-        print(f"[WARNING] Could not load VecNormalize: {e}. Proceeding with base environment.")
-        return env
 
 
 def main():
@@ -80,10 +41,9 @@ def main():
     env = VecMonitor(EpisodeMetrics(raw_env))
 
     print("[2/3] Configuring Normalization Wrapper...")
-    env = load_vec_normalize_safely(env, model_zip)
-
     print(f"[3/3] Loading Model weights from: {model_zip.name}...")
     try:
+        env = load_normalized_env(model_zip, env, training=False)
         model = PPO.load(model_zip, env=env)
     except Exception as e:
         print(f"\n[ERROR] Failed to load policy weights: {e}")
@@ -110,8 +70,15 @@ def main():
             # Check if any sub-environment reached terminal state
             is_done = dones[0] if isinstance(dones, (list, np.ndarray)) else dones
             if is_done or step_count >= args.max_episode_steps:
-                reason = "Natural Terminal State" if is_done else f"Max Steps Reached ({args.max_episode_steps})"
-                print(f"[Reset] Episode finished: {reason} at step {step_count}")
+                info = infos[0]
+                reason = info.get("termination_reason", "Unspecified") if is_done else "Replay step limit"
+                summary = f"[Replay] {reason} | {step_count} steps"
+                if is_done and info["patrol_heat_score"] > 0:
+                    summary += f" | heat {info['patrol_heat_score']:.1f} ({info['patrol_heat_pct']:.2f}%)"
+                    summary += f" | mean heat {info['patrol_mean_heat_pct']:.2f}% | mean cold {info['patrol_mean_cold_pct']:.2f}%"
+                elif is_done:
+                    summary += f" | coverage {info['coverage_pct']:.2f}%"
+                print(summary)
                 if not is_done or "terminal_observation" not in infos[0]:
                     obs = env.reset()
                 step_count = 0

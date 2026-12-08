@@ -1,4 +1,4 @@
-[gd_scene load_steps=28 format=3 uid="uid://bhjj5yx5onpie"]
+[gd_scene load_steps=24 format=3 uid="uid://bhjj5yx5onpie"]
 
 [ext_resource type="Script" path="res://scripts/swarm_controller.gd" id="1_hodql"]
 [ext_resource type="Script" path="res://scenes/swarm_test.gd" id="1_vuxhg"]
@@ -7,11 +7,7 @@
 [ext_resource type="Script" path="res://scripts/NoFlyZone.gd" id="3_63cna"]
 [ext_resource type="Script" path="res://scripts/camera_3d.gd" id="3_gull1"]
 [ext_resource type="Script" path="res://scripts/no_fly_zone_manager.gd" id="4_mqnkt"]
-[ext_resource type="Script" path="res://scripts/rl_environment.gd" id="5_x3jkk"]
-[ext_resource type="Script" path="res://scripts/agents/drone_swarm_ai_controller.gd" id="6_h73wq"]
-[ext_resource type="Script" path="res://scripts/rl_bridge.gd" id="12_cpfqh"]
 [ext_resource type="Script" path="res://scripts/grid_manager.gd" id="12_fj23i"]
-[ext_resource type="Script" path="res://scripts/grid_logger.gd" id="13_fes1f"]
 [ext_resource type="Script" path="res://scripts/hud.gd" id="13_ihgyo"]
 [ext_resource type="Script" path="res://scripts/ObstacleSpawner.gd" id="14_srhl7"]
 [ext_resource type="Script" path="res://scripts/MovingObstacle.gd" id="15_2mx36"]
@@ -81,12 +77,6 @@ script = ExtResource("3_63cna")
 script = ExtResource("4_mqnkt")
 num_zones = 2
 
-[node name="RL Environment" type="Node" parent="."]
-script = ExtResource("5_x3jkk")
-
-[node name="Drone Swarm AI Controller" type="Node3D" parent="."]
-script = ExtResource("6_h73wq")
-
 [node name="DynamicCamera" type="Camera3D" parent="." node_paths=PackedStringArray("swarm_controller")]
 transform = Transform3D(1, 0, 0, 0, 0.939693, 0.34202, 0, -0.34202, 0.939693, 0, 11.961, 20.498)
 script = ExtResource("3_gull1")
@@ -117,12 +107,7 @@ environment = SubResource("Environment_xftcb")
 
 [node name="GridManager" type="Node3D" parent="."]
 script = ExtResource("12_fj23i")
-
-[node name="GridLogger" type="Node" parent="GridManager"]
-script = ExtResource("13_fes1f")
-
-[node name="RLBridge" type="Node3D" parent="."]
-script = ExtResource("12_cpfqh")
+mission = "patrol"
 
 [node name="Obstacles" type="Node3D" parent="."]
 script = ExtResource("14_srhl7")
@@ -177,7 +162,7 @@ stretch = true
 
 [node name="SubViewport" type="SubViewport" parent="MultiViewContainer/View1"]
 handle_input_locally = false
-size = Vector2i(574, 322)
+size = Vector2i(2, 2)
 render_target_update_mode = 4
 
 [node name="CameraFollow" type="Camera3D" parent="MultiViewContainer/View1/SubViewport" node_paths=PackedStringArray("swarm_controller")]
@@ -193,7 +178,7 @@ stretch = true
 
 [node name="SubViewport" type="SubViewport" parent="MultiViewContainer/View2"]
 handle_input_locally = false
-size = Vector2i(574, 322)
+size = Vector2i(2, 2)
 render_target_update_mode = 4
 
 [node name="CameraManual" type="Camera3D" parent="MultiViewContainer/View2/SubViewport" node_paths=PackedStringArray("swarm_controller")]
@@ -209,7 +194,7 @@ stretch = true
 
 [node name="SubViewport" type="SubViewport" parent="MultiViewContainer/View3"]
 handle_input_locally = false
-size = Vector2i(574, 322)
+size = Vector2i(2, 2)
 render_target_update_mode = 4
 
 [node name="CameraStatic" type="Camera3D" parent="MultiViewContainer/View3/SubViewport" node_paths=PackedStringArray("swarm_controller")]
@@ -224,7 +209,7 @@ stretch = true
 
 [node name="SubViewport" type="SubViewport" parent="MultiViewContainer/View4"]
 handle_input_locally = false
-size = Vector2i(574, 322)
+size = Vector2i(2, 2)
 render_target_update_mode = 4
 
 [node name="CameraSide" type="Camera3D" parent="MultiViewContainer/View4/SubViewport" node_paths=PackedStringArray("swarm_controller")]
@@ -241,20 +226,40 @@ offset_right = 40.0
 offset_bottom = 40.0
 script = ExtResource("13_ihgyo")
 
-[node name="Coverage" type="Label" parent="CanvasLayer/HUD"]
+[node name="MissionStats" type="VBoxContainer" parent="CanvasLayer/HUD"]
 layout_mode = 0
-offset_right = 40.0
-offset_bottom = 23.0
-theme_override_colors/font_color = Color(0.976471, 0.988235, 0, 1)
-theme_override_font_sizes/font_size = 50
-text = "0 %"
+offset_left = 12.0
+offset_top = 10.0
+mouse_filter = 2
+theme_override_constants/separation = 2
+
+[node name="Coverage" type="Label" parent="CanvasLayer/HUD/MissionStats"]
+layout_mode = 2
+theme_override_constants/outline_size = 5
+theme_override_font_sizes/font_size = 32
+text = "Coverage 0.00%"
+
+[node name="Heat" type="Label" parent="CanvasLayer/HUD/MissionStats"]
+visible = false
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 0.75, 0.37, 1)
+theme_override_constants/outline_size = 5
+theme_override_font_sizes/font_size = 32
+text = "Patrol heat 0.00%"
+
+[node name="HeatScore" type="Label" parent="CanvasLayer/HUD/MissionStats"]
+visible = false
+layout_mode = 2
+theme_override_constants/outline_size = 5
+theme_override_font_sizes/font_size = 18
+text = "Heat score 0.0"
 
 [node name="CameraMode" type="Label" parent="CanvasLayer/HUD"]
 visible = false
 layout_mode = 0
-offset_top = 100.0
+offset_top = 136.0
 offset_right = 40.0
-offset_bottom = 123.0
+offset_bottom = 159.0
 theme_override_colors/font_color = Color(0.976471, 0.988235, 0, 1)
 theme_override_font_sizes/font_size = 40
 text = "Camera mode: Static"
