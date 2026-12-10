@@ -24,4 +24,4 @@ Then turn on **RL trainer** in the header. The sandbox rebuilds a clean episode 
 
 ## Connect AirSim Map
 
-Turn on **AirSim** to listen for the existing simulated OctoMap stream on UDP `5005` (editable on the **RL** tab). The map opens in a separate view, and the sandbox's local simulation pauses until you turn the toggle off. The status shows whether a complete map arrived. This is a read-only inspection connection; the sandbox does not send flight commands. The separate AirSim demo scene remains available through the existing launcher option.
+Turn on **AirSim** to listen for the legacy OctoMap stream on UDP `5005` (editable on the **RL** tab). The map opens in a separate view, and the sandbox's local simulation pauses until you turn the toggle off. This is a read-only inspection connection. For the new WebSocket swarm mirror and free/occupied OctoMap layers, use `--airsim_demo` or the [opt-in main scene](airsim_bridge.md).

@@ -16,13 +16,13 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
 $logDir = Join-Path $project '.godot\project_checks'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
-function Invoke-GodotCheck([string]$Name, [switch]$Headless) {
+function Invoke-GodotCheck([string]$Name, [switch]$Headless, [string[]]$UserArgs = @()) {
     $log = Join-Path $logDir "$Name.log"
     $godotArgs = @('--path', '.', '--script', "res://training/tests/$Name.gd", '--quit-after', 900,
         '--max-fps', 120, '--log-file', ('"{0}"' -f $log))
     if ($Headless) { $godotArgs += '--headless' }
     else { $godotArgs += @('--resolution', '1280x800') }
-    $godotArgs += @('--', "--port=$Port")
+    $godotArgs += @('--', "--port=$Port") + $UserArgs
     $process = Start-Process -FilePath $GodotPath -WorkingDirectory $project -ArgumentList $godotArgs -WindowStyle Hidden -Wait -PassThru
     $lines = @(Get-Content -LiteralPath $log)
     if ($process.ExitCode -ne 0 -or $lines -match 'SCRIPT ERROR:' -or -not ($lines -match '^Passed ')) {
@@ -40,6 +40,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Python unit tests failed.' }
 
     Invoke-GodotCheck grid_state -Headless
+    Invoke-GodotCheck shared_arena -Headless -UserArgs @('--airsim_shared_arena')
     Invoke-GodotCheck avoidance -Headless
     & $python -u training/check_env.py --godot_path $GodotPath --port $Port
     if ($LASTEXITCODE -ne 0) { throw 'Godot/Python integration checks failed.' }

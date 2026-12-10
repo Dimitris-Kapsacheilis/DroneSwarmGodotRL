@@ -1,41 +1,55 @@
-[gd_scene load_steps=7 format=3 uid="uid://b2fwbmswj3hc8"]
+[gd_scene load_steps=4 format=3 uid="uid://b2fwbmswj3hc8"]
 
-[ext_resource type="Script" path="res://scripts/WaypointManager.gd" id="1_8ynq4"]
-[ext_resource type="Script" path="res://scripts/WaypointSender.gd" id="1_e4ci5"]
-[ext_resource type="Script" path="res://scenes/airsim/octomap_viewer.gd" id="1_rvvc6"]
-[ext_resource type="Script" path="res://scripts/OctoMapReceiver.gd" id="2_p6emw"]
+[ext_resource type="Script" path="res://scenes/airsim/octomap_viewer.gd" id="1_viewer"]
 
-[sub_resource type="StandardMaterial3D" id="DroneMaterial"]
-albedo_color = Color(1, 0.35, 0.05, 1)
+[sub_resource type="StandardMaterial3D" id="Material_floor"]
+albedo_color = Color(0.13, 0.17, 0.19, 1)
 
-[sub_resource type="SphereMesh" id="DroneMesh"]
-material = SubResource("DroneMaterial")
-radius = 0.35
-height = 0.7
+[sub_resource type="PlaneMesh" id="Mesh_floor"]
+material = SubResource("Material_floor")
+size = Vector2(30, 30)
 
-[node name="Node3D" type="Node3D"]
-script = ExtResource("1_rvvc6")
+[node name="AirSimBridgeTest" type="Node3D"]
+script = ExtResource("1_viewer")
 
 [node name="OverviewCamera" type="Camera3D" parent="."]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 2.12154)
 current = true
+fov = 52.0
 
 [node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-55, -25, 0)
+light_energy = 1.5
 
-[node name="WaypointManager" type="Node" parent="." node_paths=PackedStringArray("waypoint_sender", "octomap_receiver", "drone")]
-script = ExtResource("1_8ynq4")
-waypoint_sender = NodePath("../WaypointSender")
-octomap_receiver = NodePath("../OctoMapReceiver")
-drone = NodePath("../Drone")
+[node name="Floor" type="MeshInstance3D" parent="."]
+position = Vector3(15, 0, 15)
+mesh = SubResource("Mesh_floor")
 
-[node name="WaypointSender" type="Node" parent="."]
-script = ExtResource("1_e4ci5")
+[node name="Drones" type="Node3D" parent="."]
 
-[node name="OctoMapReceiver" type="Node3D" parent="." node_paths=PackedStringArray("overview_camera")]
-script = ExtResource("2_p6emw")
-overview_camera = NodePath("../OverviewCamera")
+[node name="HUD" type="CanvasLayer" parent="."]
 
-[node name="Drone" type="Node3D" parent="."]
+[node name="Readout" type="VBoxContainer" parent="HUD"]
+offset_left = 16.0
+offset_top = 12.0
 
-[node name="Marker" type="MeshInstance3D" parent="Drone"]
-mesh = SubResource("DroneMesh")
+[node name="Status" type="Label" parent="HUD/Readout"]
+theme_override_constants/outline_size = 5
+text = "AirSim bridge"
+
+[node name="Motion" type="Button" parent="HUD/Readout"]
+toggle_mode = true
+text = "Survey routes"
+
+[node name="Free" type="CheckButton" parent="HUD/Readout"]
+button_pressed = true
+text = "Free voxels"
+
+[node name="Occupied" type="Label" parent="HUD/Readout"]
+theme_override_colors/font_color = Color(1, 0.58, 0.24, 1)
+theme_override_constants/outline_size = 5
+text = "Occupied: 0"
+
+[node name="FreeCount" type="Label" parent="HUD/Readout"]
+theme_override_colors/font_color = Color(0.24, 0.92, 0.85, 1)
+theme_override_constants/outline_size = 5
+text = "Free: 0"

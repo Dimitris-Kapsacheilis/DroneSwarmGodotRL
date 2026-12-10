@@ -10,6 +10,8 @@ param(
     [ValidateSet('block', 'penalize')][string]$NfzMode,
     [string]$GodotPath = (Join-Path $env:USERPROFILE 'Documents\godot.exe'),
     [switch]$Render,
+    [switch]$AirSim,
+    [string]$AirSimUrl,
     [switch]$CompareRandom,
     [switch]$CompareIdle,
     [switch]$Stochastic
@@ -41,6 +43,8 @@ $evalArgs = @('--match_run', $Run, '--godot_path', $GodotPath, '--port', $Port, 
 $evalArgs += @('--seeds') + $Seeds + @('--model') + $models
 if ($Scenarios) { $evalArgs += @('--scenarios') + $Scenarios }
 if ($Render) { $evalArgs += '--viz' }
+if ($AirSim) { $evalArgs += '--airsim_bridge' }
+if ($AirSimUrl) { $evalArgs += @('--airsim_url', $AirSimUrl) }
 if ($PSBoundParameters.ContainsKey('Speedup')) { $evalArgs += @('--speedup', $Speedup) }
 elseif ($Render) { $evalArgs += @('--speedup', 1) }
 if ($NfzMode) { $evalArgs += @('--nfz_training', $NfzMode) }

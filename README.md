@@ -24,13 +24,13 @@ It starts with one idle drone and an empty map. Use the **Sensor** tab to tune t
 
 ## AirSim Bridge
 
-The project starts the local swarm by default. To open the existing AirSim and OctoMap scene, enable **Use AirSim Bridge** on the root of `scenes/launch.tscn`, or launch Godot with the option below. Use `--airsim_bridge=false` to override the scene setting from the command line.
+The main swarm runs locally by default. Use `--airsim_demo` to open the bridge test scene, or `--airsim_bridge` to mirror the main swarm into AirSim. Both use the same named multi-drone WebSocket bridge.
 
 ```powershell
-& "C:\path\to\godot.exe" --path . -- --airsim_bridge
+& "C:\path\to\godot.exe" --path . -- --airsim_demo --airsim_drones=8
 ```
 
-In AirSim mode, the OctoMap scene listens for map data on UDP port `5005` and connects to the external waypoint controller on loopback port `5006`. Press `M` to start the scene's waypoint sequence once the map and controller are ready. The current bridge is a one-vehicle viewer and waypoint demo. The PPO trainer and patrol HUD use the local Godot swarm scene.
+See the [Windows and WSL setup](docs/airsim_bridge.md) for running AirSim, mirroring the swarm, displaying occupied and free OctoMap leaves, and connecting a rendered PPO run.
 
 ## Quick Start
 

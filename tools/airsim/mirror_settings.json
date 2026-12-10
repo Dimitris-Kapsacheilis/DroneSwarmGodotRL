@@ -1,0 +1,13 @@
+{
+  "SettingsVersion": 1.2,
+  "SimMode": "Multirotor",
+  "PhysicsEngineName": "ExternalPhysicsEngine",
+  "ViewMode": "Manual",
+  "EngineSound": false,
+  "CameraDefaults": {
+    "CaptureSettings": [
+      { "ImageType": 1, "Width": 160, "Height": 90, "FOV_Degrees": 90 }
+    ]
+  },
+  "CameraDirector": { "X": -15, "Y": 15, "Z": -60, "Pitch": -90, "Yaw": 0, "Roll": 0 }
+}

@@ -16,6 +16,8 @@ param(
     [ValidateRange(0.00000001, 1.0)][double]$ResumeLearningRate = 0.00005,
     [string]$GodotPath = (Join-Path $env:USERPROFILE 'Documents\godot.exe'),
     [switch]$Render,
+    [switch]$AirSim,
+    [string]$AirSimUrl,
     [switch]$PenalizeNfz,
     [switch]$BlockNfz,
     [switch]$Smoke
@@ -59,6 +61,8 @@ $trainArgs = @(
     '--episode_log_every', $LogEvery
 )
 if ($Render) { $trainArgs += '--viz' }
+if ($AirSim) { $trainArgs += '--airsim_bridge' }
+if ($AirSimUrl) { $trainArgs += @('--airsim_url', $AirSimUrl) }
 if ($ResumeFrom) {
     if (-not [System.IO.Path]::IsPathRooted($ResumeFrom)) { $ResumeFrom = Join-Path $project $ResumeFrom }
     $trainArgs += @('--resume_model_path', (Resolve-Path -LiteralPath $ResumeFrom).Path,

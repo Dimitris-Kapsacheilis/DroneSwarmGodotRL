@@ -2,6 +2,8 @@
 class_name ObstacleSpawner
 extends Node3D
 
+const SharedArena = preload("res://scripts/airsim/shared_arena.gd")
+
 @onready var grid_manager = get_node_or_null("/root/Swarm Test/GridManager")
 
 @export_group("Obstacle Configuration")
@@ -24,6 +26,8 @@ extends Node3D
 
 var rng = RandomNumberGenerator.new()
 var placed_obstacles: Array[Node3D] = []
+var shared_arena: Dictionary = {}
+var _shared_root: Node3D
 
 func _ready() -> void:
 	if grid_manager != null and "grid_size" in grid_manager:
@@ -33,6 +37,19 @@ func _ready() -> void:
 	spawn_all_obstacles()
 
 func spawn_all_obstacles() -> void:
+	if not shared_arena.is_empty():
+		if not _shared_root:
+			_shared_root = Node3D.new()
+			_shared_root.name = "SharedArena"
+			add_child(_shared_root)
+			SharedArena.build(_shared_root, shared_arena)
+		for box in _shared_root.get_children():
+			if box.is_in_group("obstacles"):
+				if not placed_obstacles.has(box):
+					placed_obstacles.append(box)
+				if grid_manager:
+					grid_manager.register_obstacle(box)
+		return
 	# Verify at least one scene is assigned
 	if not _has_any_valid_scene():
 		push_error("ObstacleSpawner: No PackedScenes assigned! Please assign at least one obstacle scene in the Inspector.")
@@ -250,6 +267,9 @@ func _find_nfz_recursive(node: Node, found: Array) -> void:
 
 func reset_obstacles() -> void:
 	placed_obstacles.clear()
+	if not shared_arena.is_empty():
+		spawn_all_obstacles()
+		return
 
 	var current_obstacles = get_tree().get_nodes_in_group("obstacles")
 	for obs in current_obstacles:

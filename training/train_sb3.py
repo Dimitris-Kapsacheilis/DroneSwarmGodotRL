@@ -107,6 +107,11 @@ def add_geometry_options(parser):
     parser.add_argument("--mpc_execution_steps", type=voxel_count, help="Waypoints before replanning. Default 3.")
 
 
+def add_bridge_options(parser):
+    parser.add_argument("--airsim_bridge", action="store_true", help="Mirror the local scene into AirSim (off by default).")
+    parser.add_argument("--airsim_url", help="AirSim bridge WebSocket URL (default ws://127.0.0.1:9080).")
+
+
 def add_heat_options(parser):
     parser.add_argument("--heat_decay_seconds", type=float, help="Seconds for full heat to cool. Default 300.")
     parser.add_argument("--heat_distance_falloff", type=float, help="0 = uniform, 1 = standard, >1 = steeper.")
@@ -176,6 +181,9 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
     }
     if getattr(args, "macro_actions", False):
         options["macro_actions"] = "true"
+    options["airsim_bridge"] = "true" if args.airsim_bridge else "false"
+    if args.airsim_url:
+        options["airsim_url"] = args.airsim_url
     try:
         if args.godot_path:
             project = Path(__file__).resolve().parents[1]
@@ -191,7 +199,6 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
                 f"--env_seed={args.seed}",
                 f"--speedup={args.speedup}",
                 f"--action_repeat={args.action_repeat}",
-                "--airsim_bridge=false",
                 *(f"--{key}={value}" for key, value in options.items()),
             ))
             process = subprocess.Popen(command, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
@@ -204,7 +211,6 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
             speedup=args.speedup,
             action_repeat=args.action_repeat,
             port=args.port,
-            airsim_bridge="false",
             **options,
         )
         metrics = EpisodeMetrics(env)
@@ -327,6 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scenario", choices=("standard", "open", "cluttered"))
     add_heat_options(parser)
     add_geometry_options(parser)
+    add_bridge_options(parser)
     parser.add_argument("--speedup", default=4, type=int)
     parser.add_argument("--n_parallel", default=1, type=int)
     parser.add_argument("--port", default=11008, type=int)
@@ -363,6 +370,8 @@ def main() -> None:
         parser.error("Macro PPO requires a finite episode cap.")
     if args.n_parallel < 1 or (args.n_parallel > 1 and not args.env_path):
         parser.error("--n_parallel must be positive and requires --env_path for multiple instances")
+    if args.airsim_bridge and (args.n_parallel != 1 or not (args.godot_path or args.env_path)):
+        parser.error("The AirSim mirror requires a single simulator launched by the trainer")
     if min(args.speedup, args.action_repeat, args.timesteps) < 1 or (args.n_steps is not None and args.n_steps < 2):
         parser.error("Use positive speedup, action_repeat and timesteps, and at least two rollout steps")
     if args.max_episode_timesteps is not None and args.max_episode_timesteps < 0:

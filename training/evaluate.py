@@ -15,7 +15,7 @@ from checkpoints import load_normalized_env
 from diagnostics import ACTION_COUNTS
 from run_records import append_settings, create_run, read_settings
 from train_sb3 import (
-    ACTION_METRICS, CATEGORICAL_MODES, ENV_OPTIONS, METRIC_NAMES, add_geometry_options, add_heat_options,
+    ACTION_METRICS, CATEGORICAL_MODES, ENV_OPTIONS, METRIC_NAMES, add_bridge_options, add_geometry_options, add_heat_options,
     open_environment, validate_heat_options,
 )
 
@@ -157,6 +157,7 @@ def main():
     parser.add_argument("--macro_actions", action="store_true", default=None)
     add_heat_options(parser)
     add_geometry_options(parser)
+    add_bridge_options(parser)
     parser.add_argument("--scenarios", choices=("open", "standard", "cluttered"), nargs="+")
     parser.add_argument("--seeds", type=int, nargs="+", default=(101, 202))
     parser.add_argument("--episodes", type=int, default=2)
