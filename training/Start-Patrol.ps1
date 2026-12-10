@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidateRange(1, 2147483647)][int]$Steps = 50000,
+    [ValidateRange(0, 2147483646)][int]$Seed = 1,
     [ValidateRange(1024, 65535)][int]$Port = 11008,
     [ValidateRange(1, 120)][int]$Speedup = 4,
     [ValidateRange(0, 2147483647)][int]$LogEvery = 5,
@@ -10,6 +11,8 @@ param(
     [ValidateRange(0, 1000000)][double]$HeatRewardWeight = 150.0,
     [ValidateRange(0, 1000000)][double]$TeamGainRewardWeight = 200.0,
     [ValidateRange(0, 1000000)][double]$DroneGainRewardWeight = 450.0,
+    [ValidateRange(1.0, 600.0)][double]$RevisitSeconds = 12.0,
+    [ValidateRange(0, 1000000)][double]$RevisitRewardWeight = 300.0,
     [ValidateSet('cuda', 'cpu', 'auto')][string]$Device = 'cuda',
     [string]$Experiment,
     [string]$ResumeFrom,
@@ -49,7 +52,7 @@ $nfz = if ($BlockNfz -or ($PSBoundParameters.ContainsKey('PenalizeNfz') -and -no
 $invariant = [System.Globalization.CultureInfo]::InvariantCulture
 
 $trainArgs = @(
-    '--godot_path', $GodotPath, '--device', $Device, '--speedup', $Speedup, '--port', $Port,
+    '--godot_path', $GodotPath, '--device', $Device, '--speedup', $Speedup, '--port', $Port, '--seed', $Seed,
     '--scenario', 'standard', '--mission', 'patrol', '--action_mode', 'bounded_routes',
     '--macro_actions', '--mpc_prediction_horizon', '20', '--mpc_execution_steps', '1',
     '--action_repeat', '1', '--max_episode_timesteps', $EpisodeTicks, '--n_steps', $rolloutSteps,
@@ -57,6 +60,8 @@ $trainArgs = @(
     '--patrol_heat_reward_weight', $HeatRewardWeight.ToString($invariant),
     '--patrol_team_gain_reward_weight', $TeamGainRewardWeight.ToString($invariant),
     '--patrol_drone_gain_reward_weight', $DroneGainRewardWeight.ToString($invariant),
+    '--patrol_revisit_seconds', $RevisitSeconds.ToString($invariant),
+    '--patrol_revisit_reward_weight', $RevisitRewardWeight.ToString($invariant),
     '--timesteps', $Steps, '--experiment_name', $Experiment, '--nfz_training', $nfz,
     '--episode_log_every', $LogEvery
 )

@@ -13,6 +13,7 @@ from stable_baselines3.common.utils import check_for_correct_spaces
 
 from checkpoints import load_normalized_env
 from diagnostics import ACTION_COUNTS
+from patrol_eval import ScriptedSweep, fixed_window_scores, patrol_report
 from run_records import append_settings, create_run, read_settings
 from train_sb3 import (
     ACTION_METRICS, CATEGORICAL_MODES, ENV_OPTIONS, METRIC_NAMES, add_bridge_options, add_geometry_options, add_heat_options,
@@ -25,6 +26,7 @@ LEGACY_PATROL_WEIGHTS = {
     "patrol_heat_reward_weight": 100.0,
     "patrol_team_gain_reward_weight": 0.0,
     "patrol_drone_gain_reward_weight": 0.0,
+    "patrol_revisit_reward_weight": 0.0,
 }
 
 
@@ -55,6 +57,8 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
     results = []
     with open_environment(args) as env:
         settings = env.venv.get_run_settings()[0]
+        if args.mission == "patrol" and not settings.get("patrol_revisit_seconds"):
+            raise RuntimeError("The Godot build does not provide patrol revisit metrics. Re-export the current project.")
         if bool(settings.get("macro_actions")) != args.macro_actions:
             raise RuntimeError("The simulation did not apply the requested decision mode.")
         categorical_count = CATEGORICAL_MODES.get(settings.get("action_mode"))
@@ -65,11 +69,14 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
             set_random_seed(args.seed)
         obs = env.reset()
         rng = np.random.default_rng(args.seed)
+        sweep = ScriptedSweep(settings, env.num_envs, rng) if baseline == "sweep" else None
         episode_reward = np.zeros(env.num_envs)
         ready = np.ones(env.num_envs, dtype=bool) if args.macro_actions else None
         for _ in range(args.episodes * args.max_episode_timesteps):
             if model is not None:
                 action = predict_actions(model, obs, ready, env.action_space, not args.stochastic)
+            elif sweep is not None:
+                action = sweep.actions(obs, ready, env.action_space)
             elif baseline == "random":
                 count = env.num_envs if ready is None else int(ready.sum())
                 shape = (count, *env.action_space.shape)
@@ -98,6 +105,8 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
             for name in dict.fromkeys((*ACTION_METRICS, *ACTION_COUNTS)):
                 metrics[name] = mean(agent[name] for agent in infos)
             metrics["patrol_drone_heat_gain"] = mean(agent["patrol_drone_heat_gain"] for agent in infos)
+            if args.mission == "patrol":
+                metrics.update(fixed_window_scores(metrics, args.max_episode_timesteps))
             results.append({
                 **metrics,
                 "termination_reason": info.get("termination_reason", "Unspecified"),
@@ -105,6 +114,8 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
                 "mean_drone_return": float(episode_reward.mean()),
             })
             episode_reward.fill(0)
+            if sweep is not None:
+                sweep.reset()
             if len(results) >= args.episodes:
                 break
     if len(results) != args.episodes:
@@ -112,7 +123,8 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
     summary = {key: mean(row[key] for row in results) for key in results[0] if key != "termination_reason"}
     policy_label = baseline if model is None else "PPO sampled" if args.stochastic else "PPO deterministic"
     mission_score = (
-        f"mean heat {summary['patrol_mean_heat_pct']:.2f}%, mean cold {summary['patrol_mean_cold_pct']:.2f}%"
+        f"window heat {summary['patrol_window_heat_pct']:.2f}%, window cold {summary['patrol_window_cold_pct']:.2f}%, "
+        f"revisited {summary['patrol_revisited_pct']:.2f}%"
         if args.mission == "patrol" else f"coverage {summary['coverage_pct']:.2f}%"
     )
     print(f"[Eval] {args.scenario} seed {args.seed} | {policy_label} | {mission_score} | "
@@ -135,8 +147,9 @@ def record_episodes(path, label, model, trial, episodes):
 def aggregate(episodes):
     fields = ("mean_drone_return", "patrol_mean_heat_pct", "patrol_mean_cold_pct", "coverage_pct",
               "episode_timesteps", "time_limit", "hit_nfz", "hit_obstacle", "hit_teammate",
-              "patrol_team_heat_gain", "patrol_drone_heat_gain")
-    return {"episodes": len(episodes), **{key: mean(row[key] for row in episodes) for key in fields}}
+              "patrol_team_heat_gain", "patrol_drone_heat_gain", "patrol_revisit_events", "patrol_revisited_pct",
+              "patrol_window_heat_pct", "patrol_window_cold_pct")
+    return {"episodes": len(episodes), **{key: mean(row[key] for row in episodes) for key in fields if key in episodes[0]}}
 
 
 def main():
@@ -148,8 +161,10 @@ def main():
     policy.add_argument("--model", nargs="+", help="One or more trusted SB3 checkpoints to compare.")
     policy.add_argument("--idle", action="store_true")
     policy.add_argument("--random", action="store_true", help="Evaluate a seeded uniform random policy.")
+    policy.add_argument("--sweep", action="store_true", help="Evaluate the scripted cold-seeking sweep reference.")
     parser.add_argument("--compare_idle", action="store_true", help="Evaluate a checkpoint and idle reference on the same trials.")
     parser.add_argument("--compare_random", action="store_true", help="Evaluate a seeded random reference on the same trials.")
+    parser.add_argument("--compare_sweep", action="store_true", help="Evaluate the scripted sweep alongside a checkpoint.")
     parser.add_argument("--stochastic", action="store_true", help="Sample the policy instead of using deterministic actions.")
     parser.add_argument("--match_run", type=Path, help="Reuse effective settings from a training run directory.")
     parser.add_argument("--mission", choices=("coverage", "patrol"))
@@ -192,6 +207,10 @@ def main():
         parser.error("--compare_idle requires --model")
     if args.compare_random and not (args.model or args.idle):
         parser.error("--compare_random requires --model or --idle")
+    if args.compare_sweep and not args.model:
+        parser.error("--compare_sweep requires --model")
+    if (args.sweep or args.compare_sweep) and (args.mission != "patrol" or args.action_mode not in CATEGORICAL_MODES):
+        parser.error("The sweep reference requires patrol with --action_mode bounded_routes or discrete")
     if args.stochastic and not args.model:
         parser.error("--stochastic requires --model")
     torch.set_num_threads(1)
@@ -204,11 +223,13 @@ def main():
     report = directory / "results.txt"
     episode_csv = directory / "episodes.csv"
     primary = "PPO sampled" if args.stochastic else "PPO deterministic"
-    trials = [(f"{primary}: {Path(path).name}", path, model) for path, model in models]
+    trials = [(f"{primary}: {Path(path).parent.name}/{Path(path).name}", path, model) for path, model in models]
     if args.idle or args.compare_idle:
         trials.append(("idle", None, None))
     if args.random or args.compare_random:
         trials.append(("random", None, None))
+    if args.sweep or args.compare_sweep:
+        trials.append(("sweep", None, None))
     totals = defaultdict(list)
     for scenario in args.scenarios:
         for seed in args.seeds:
@@ -236,6 +257,14 @@ def main():
     for (scenario, policy), episodes in totals.items():
         summary = aggregate(episodes)
         append_settings(directory / "summary.txt", f"{scenario} / {policy}", summary)
+    if args.mission == "patrol":
+        settings = result["settings"]
+        seconds = (args.max_episode_timesteps * settings["action_repeat"] * settings["simulation_speed"] /
+                   settings["physics_ticks_per_second"])
+        overview = directory / "patrol_report.md"
+        overview.write_text(patrol_report(totals, [(name, path or name) for name, path, _ in trials], args.seeds,
+                                          seconds, settings["patrol_revisit_seconds"]), encoding="utf-8")
+        print(f"Patrol comparison: {overview.resolve()}")
     append_settings(record, "Outcome", {"status": "complete", "report": report.resolve()})
     print(f"Results: {report.resolve()}")
 

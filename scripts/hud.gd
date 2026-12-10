@@ -51,7 +51,9 @@ func _process(_delta: float) -> void:
 		if patrol:
 			coverage_text.text = "Warm voxels %.2f%%" % grid_manager.get_warm_voxel_percentage()
 			heat_text.text = "Patrol heat %.2f%%" % grid_manager.patrol_heat.heat_percent
-			heat_score_text.text = "Heat %.1f / %d free" % [grid_manager.patrol_heat.total_heat, grid_manager.total_traversable_cells]
+			heat_score_text.text = "Heat %.1f / %d free\nRevisited %.2f%% (%.0fs gap)" % [
+				grid_manager.patrol_heat.total_heat, grid_manager.total_traversable_cells,
+				grid_manager.patrol_heat.revisited_percent(grid_manager.total_traversable_cells), grid_manager.patrol_heat.revisit_seconds]
 		else:
 			coverage_text.text = "Coverage %.2f%%" % grid_manager.get_coverage_percentage()
 

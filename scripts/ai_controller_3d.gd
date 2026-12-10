@@ -149,10 +149,12 @@ func get_expected_observation_size() -> int:
 @export var patrol_heat_reward_weight: float = 150.0
 @export var patrol_team_gain_reward_weight: float = 200.0
 @export var patrol_drone_gain_reward_weight: float = 450.0
+@export var patrol_revisit_reward_weight: float = 300.0
 @export var patrol_invalid_move_penalty: float = 0.05
 var _previous_heat_integral := 0.0
 var _previous_team_heat_gain := 0.0
 var _previous_drone_heat_gain := 0.0
+var _previous_revisit_events := 0
 @export var time_step_penalty: float = 0.04
 @export var invalid_move_penalty: float = 1.0
 @export var revisit_penalty: float = 0.15
@@ -1681,10 +1683,12 @@ func _get_patrol_reward() -> float:
 	var heat_reward := patrol_heat_reward_weight * (float(heat.score_integral) - _previous_heat_integral)
 	var new_heat_reward := patrol_team_gain_reward_weight * (float(heat.team_heat_gain) - _previous_team_heat_gain)
 	new_heat_reward += patrol_drone_gain_reward_weight * (drone_heat_gain - _previous_drone_heat_gain)
+	new_heat_reward += patrol_revisit_reward_weight * (int(heat.revisit_events) - _previous_revisit_events)
 	heat_reward += new_heat_reward / maxi(1, grid_manager.total_traversable_cells)
 	_previous_heat_integral = heat.score_integral
 	_previous_team_heat_gain = heat.team_heat_gain
 	_previous_drone_heat_gain = drone_heat_gain
+	_previous_revisit_events = heat.revisit_events
 	if _invalid_move_penalized:
 		_invalid_move_penalized = false
 		heat_reward -= patrol_invalid_move_penalty
@@ -1801,6 +1805,8 @@ func get_terminal_info() -> Dictionary:
 		"patrol_mean_cold_pct": grid_manager.patrol_heat.mean_cold_percent() if grid_manager.is_patrol() else 0.0,
 		"patrol_team_heat_gain": grid_manager.patrol_heat.team_heat_gain,
 		"patrol_drone_heat_gain": grid_manager.patrol_heat.get_drone_heat_gain(drone.drone_id),
+		"patrol_revisit_events": grid_manager.patrol_heat.revisit_events,
+		"patrol_revisited_pct": grid_manager.patrol_heat.revisited_percent(grid_manager.total_traversable_cells),
 		"busy_action_pct": 100.0 * _busy_policy_actions / maxi(1, _policy_decisions),
 		"policy_decisions": _policy_decisions,
 		"busy_actions": _busy_policy_actions,
@@ -1830,6 +1836,10 @@ func get_run_settings() -> Dictionary:
 		"patrol_heat_reward_weight": patrol_heat_reward_weight,
 		"patrol_team_gain_reward_weight": patrol_team_gain_reward_weight,
 		"patrol_drone_gain_reward_weight": patrol_drone_gain_reward_weight,
+		"patrol_revisit_reward_weight": patrol_revisit_reward_weight,
+		"patrol_revisit_seconds": grid_manager.patrol_heat.revisit_seconds,
+		"directional_obs_offset": 8 + max_tracked_frontiers * 3 + max_tracked_nfz * 3 + max_tracked_obstacles * 8 + max_tracked_teammates * 8,
+		"route_stride_cells": ROUTE_STRIDE,
 		"patrol_invalid_move_penalty": patrol_invalid_move_penalty,
 		"nfz_violation_penalty": nfz_violation_penalty,
 		"nfz_training": "penalize" if penalize_nfz_entry_in_simulation else "block",
@@ -1892,6 +1902,7 @@ func reset() -> void:
 	_previous_heat_integral = 0.0
 	_previous_team_heat_gain = 0.0
 	_previous_drone_heat_gain = 0.0
+	_previous_revisit_events = 0
 	previous_discovered_voxels = 0
 
 	_cached_nfz_nodes.clear()

@@ -45,13 +45,16 @@ METRIC_NAMES = (
     "hold_actions",
     "patrol_team_heat_gain",
     "patrol_drone_heat_gain",
+    "patrol_revisit_events",
+    "patrol_revisited_pct",
 )
 MONITOR_FIELDS = (*METRIC_NAMES, "termination_reason")
-PATROL_REWARD_OPTIONS = ("patrol_heat_reward_weight", "patrol_team_gain_reward_weight", "patrol_drone_gain_reward_weight")
+PATROL_REWARD_OPTIONS = ("patrol_heat_reward_weight", "patrol_team_gain_reward_weight", "patrol_drone_gain_reward_weight",
+                         "patrol_revisit_reward_weight")
 ENV_OPTIONS = (
     "mission", "sensor_shape", "scenario", "heat_decay_seconds", "heat_distance_falloff", "max_episode_timesteps",
     "cone_length_voxels", "mpc_prediction_horizon", "mpc_execution_steps", "action_mode", "nfz_training",
-    *PATROL_REWARD_OPTIONS,
+    "patrol_revisit_seconds", *PATROL_REWARD_OPTIONS,
 )
 
 PPO_PRESETS = {
@@ -118,6 +121,8 @@ def add_heat_options(parser):
     parser.add_argument("--patrol_heat_reward_weight", type=float, help="Shared reward for maintaining map heat. Default 150.")
     parser.add_argument("--patrol_team_gain_reward_weight", type=float, help="Shared reward for heat added or restored. Default 200.")
     parser.add_argument("--patrol_drone_gain_reward_weight", type=float, help="Reward for the drone's credited heat gain. Default 450.")
+    parser.add_argument("--patrol_revisit_reward_weight", type=float, help="Shared reward for overdue revisits. Default 300; 0 disables it.")
+    parser.add_argument("--patrol_revisit_seconds", type=float, help="Minimum gap between meaningful scans for a revisit. Default 12.")
 
 
 def validate_heat_options(parser, args):
@@ -125,6 +130,8 @@ def validate_heat_options(parser, args):
         parser.error("--heat_decay_seconds must be between 0.5 and 600")
     if args.heat_distance_falloff is not None and not 0 <= args.heat_distance_falloff <= 4:
         parser.error("--heat_distance_falloff must be between 0 and 4")
+    if args.patrol_revisit_seconds is not None and not 1 <= args.patrol_revisit_seconds <= 600:
+        parser.error("--patrol_revisit_seconds must be between 1 and 600")
     for option in PATROL_REWARD_OPTIONS:
         value = getattr(args, option)
         if value is not None and (not math.isfinite(value) or value < 0):
@@ -216,7 +223,7 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
         metrics = EpisodeMetrics(env)
         monitored = VecMonitor(metrics, filename=monitor_path, info_keywords=MONITOR_FIELDS)
         mode = options.get("action_mode")
-        requested_weights = {key: options[key] for key in PATROL_REWARD_OPTIONS if key in options}
+        requested_weights = {key: options[key] for key in (*PATROL_REWARD_OPTIONS, "patrol_revisit_seconds") if key in options}
         validate_mode = mode == "local_step" or mode in CATEGORICAL_MODES
         wants_penalties = options.get("nfz_training") == "penalize"
         settings = metrics.get_run_settings() if validate_mode or wants_penalties or requested_weights else []
@@ -226,7 +233,7 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
             world.get(key) is None or not math.isclose(world[key], value, rel_tol=1e-6)
             for key, value in requested_weights.items()
         ) for world in settings):
-            raise RuntimeError("The Godot build did not apply the requested patrol reward weights. Re-export the current project.")
+            raise RuntimeError("The Godot build did not apply the requested patrol settings. Re-export the current project.")
         if validate_mode:
             space = monitored.action_space
             if mode == "local_step":
@@ -501,7 +508,7 @@ def run(args, env, directory, record, worlds):
     rollout_keys = list(ACTION_METRICS)
     if any(world.get("mission") == "patrol" for world in worlds):
         rollout_keys.extend(("patrol_heat_score", "patrol_heat_pct", "patrol_mean_heat_pct", "patrol_mean_cold_pct",
-                             "patrol_team_heat_gain", "patrol_drone_heat_gain"))
+                             "patrol_team_heat_gain", "patrol_drone_heat_gain", "patrol_revisit_events", "patrol_revisited_pct"))
     callbacks = [RollingBestReturnCallback(directory), TrainingDiagnostics(
         directory / "swarm_episodes.csv", worlds, args.episode_log_every, rollout_keys,
     )]

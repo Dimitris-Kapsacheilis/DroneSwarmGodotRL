@@ -13,6 +13,7 @@ func _run() -> void:
 		return
 	_check_heat()
 	_check_shared_heat_credit()
+	_check_revisits()
 	_check_occupancy()
 	print("Passed patrol heat integration, shared heat credit and overlapping grid occupancy.")
 	quit()
@@ -96,6 +97,32 @@ func _check_shared_heat_credit() -> void:
 		assert(is_equal_approx(heat.get_drone_heat_gain(0), 0.5))
 		heat.reset()
 		assert(heat.team_heat_gain == 0.0 and heat.get_drone_heat_gain(0) == 0.0)
+
+func _check_revisits() -> void:
+	const DECAY := 300.0
+	var heat := Heat.new()
+	heat.revisit_seconds = 3.0
+	heat.offer_sensor_heat(0, Vector3i.ZERO, 0.8, DECAY)
+	heat.advance(2.0, DECAY, 4)
+	heat.offer_sensor_heat(0, Vector3i.ZERO, 0.8, DECAY)
+	heat.advance(2.0, DECAY, 4)
+	heat.offer_sensor_heat(1, Vector3i.ZERO, 0.1, DECAY)
+	assert(heat.revisit_events == 0)
+	heat.advance(1.0, DECAY, 4)
+	heat.begin_sensor_sample()
+	heat.offer_sensor_heat(1, Vector3i.ZERO, 0.5, DECAY)
+	heat.offer_sensor_heat(0, Vector3i.ZERO, 0.8, DECAY)
+	heat.offer_sensor_heat(0, Vector3i.ONE, 0.8, DECAY)
+	heat.finish_sensor_sample(DECAY)
+	assert(heat.revisit_events == 1 and heat.revisited_percent(4) == 25.0)
+	heat.advance(3.0, DECAY, 4)
+	heat.offer_sensor_heat(1, Vector3i.ZERO, 0.5, DECAY)
+	assert(heat.revisit_events == 2 and heat.revisited_percent(4) == 25.0)
+	heat.forget_cell(Vector3i.ZERO, DECAY)
+	heat.offer_sensor_heat(1, Vector3i.ZERO, 0.5, DECAY)
+	assert(heat.revisit_events == 2 and heat.revisited_percent(4) == 0.0)
+	heat.reset()
+	assert(heat.revisit_events == 0 and heat.revisited_percent(4) == 0.0)
 
 func _check_occupancy() -> void:
 	var world := Node3D.new()

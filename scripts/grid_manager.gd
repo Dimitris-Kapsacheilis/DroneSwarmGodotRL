@@ -767,8 +767,9 @@ func _apply_obstacle_cells(cells: Dictionary) -> void:
 
 func _erase_sensor_cell(coord: Vector3i) -> void:
 	visited_cells.erase(coord)
-	if patrol_heat.cells.has(coord):
-		patrol_heat.forget_cell(coord, heat_decay_seconds)
+	var was_warm := patrol_heat.cells.has(coord)
+	patrol_heat.forget_cell(coord, heat_decay_seconds)
+	if was_warm:
 		drone_mesh_dirty[HEAT_TRAIL_ID] = true
 	for d_id in drone_visited:
 		if drone_visited[d_id].erase(coord):

@@ -14,7 +14,7 @@ ACTION_COUNTS = (
 EPISODE_STATE = (
     "episode_timesteps", "simulated_seconds",
     "coverage_pct", "patrol_heat_score", "patrol_heat_pct", "patrol_mean_heat_pct", "patrol_mean_cold_pct",
-    "patrol_team_heat_gain",
+    "patrol_team_heat_gain", "patrol_revisit_events", "patrol_revisited_pct",
 )
 EPISODE_FIELDS = (
     "agent_transitions", "world", "episode", "scenario", "mission", "action_mode",
@@ -80,6 +80,7 @@ class TrainingDiagnostics(BaseCallback):
                     f"heat {row['patrol_heat_score']:.1f} ({row['patrol_heat_pct']:.2f}%)",
                     f"mean heat {row['patrol_mean_heat_pct']:.2f}%",
                     f"mean cold {row['patrol_mean_cold_pct']:.2f}%",
+                    f"revisited {row['patrol_revisited_pct']:.2f}% ({row['patrol_revisit_events']} events)",
                     f"heat added {row['patrol_team_heat_gain']:.1f} (by drone: {', '.join(f'{gain:.1f}' for gain in gains)})",
                 ])
             parts.extend([

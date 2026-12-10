@@ -38,16 +38,18 @@ Each run gets a unique directory under `training/runs/`. Keep the settings, epis
 
 ```powershell
 $test = "$env:USERPROFILE\Documents\GitHub\DroneSwarmGodotRL\training\Test-Patrol.ps1"
-& $test -Run RUN_NAME -CompareRandom -CompareIdle
+& $test -Run RUN_NAME -CompareSweep -CompareRandom -CompareIdle
 ```
 
-Replace `RUN_NAME` with the training folder name. The evaluator restores the run settings and writes PPO, stationary and seeded uniform-random results under `training/runs/evaluation/<run>/`. Start with `summary.txt`; use `episodes.csv` to check seed-by-seed results. The stationary reference keeps each drone at its starting voxel. Random commands use the same action space and safety checks as PPO. Add `-Render` to watch a checkpoint; see the [checkpoint guide](training_setup.md#verify-a-checkpoint).
+Replace `RUN_NAME` with the training folder name. The evaluator restores the run settings and writes a new folder under `training/runs/evaluation/`. Start with `patrol_report.md` for a comparison table and paired wins, then use `episodes.csv` for each seed. The stationary reference holds position; random samples the action space; the scripted sweep prefers cooler, clear axial moves with short-term memory. All are subject to the same simulator checks. `-CompareSweep` supports `bounded_routes` and `discrete`. Add `-Render` to watch a checkpoint; see the [checkpoint guide](training_setup.md#verify-a-checkpoint).
 
-Compare mean heat percentage (higher is better), mean cold percentage (lower is better), and failures and episode length. Mean cold percentage measures the fraction of traversable voxel-time at zero heat, including never-observed voxels. Read it alongside failures because an early termination shortens the scoring window.
+Read **Completed** first: reaching the time cap is not a patrol success, but failures cut the mission short. **Window heat** and **Window cold** score the entire scheduled trial; after failure the remaining time earns no heat and counts as all cold. **Ever scanned** measures exploration. **Revisited** measures the percentage of free voxels scanned again after at least `-RevisitSeconds` (12 simulated seconds by default). Read both: scanning broadly once is coverage; coming back across the map is patrol. A qualifying sensor reading must have at least 0.2 strength, and simultaneous scans count once. Brief repeated scans do not count as separate revisits. A trial shorter than the gap cannot score a revisit. The older `patrol_mean_heat_pct` and `patrol_mean_cold_pct` in `episodes.csv` still describe the time that actually elapsed.
 
 ## 4. Compare Later Runs
 
-Name your next experiment `patrol_v02` and change one training variable at a time. Evaluate that run on the same held-out seeds and compare per-seed results. You can pass an intermediate snapshot such as `-Checkpoints checkpoints/patrol_macro_10000_steps.zip,final_model.zip` to see when PPO began improving.
+Name your next experiment `patrol_v02` and change one training variable at a time. `-RevisitRewardWeight 300` is the new default shared bonus for qualifying team revisits; `-RevisitRewardWeight 0` removes the bonus but still records the metric. Both retain the continuous heat reward, heat gain, long decay, and collision penalties. For a controlled experiment, start two runs from the same trusted checkpoint (`-ResumeFrom`), using the same `-Seed`, steps, and other settings, changing only that weight. A resume creates a separate run folder and does not overwrite the source.
+
+Evaluate the two resulting checkpoints together with `-Checkpoints` (absolute paths accepted), `-CompareSweep` and the same held-out `-Seeds`. Use one common `-Run` record so both see the same decay, scenario, NFZ rules and episode length. `-EpisodeTicks` can override a legacy run's short cap; use 5400 for a 90-second trial at action repeat 1. Compare both the mean and how many paired seeds improved; check the replay if a policy survives but rarely revisits. Training return and the return-based `best_model.zip` are not proof of better patrol. The observation and action spaces did not change, so existing compatible checkpoints remain evaluable.
 
 To compare trainers or network sizes with the Python CLI, use a different experiment name and keep the environment flags fixed.
 

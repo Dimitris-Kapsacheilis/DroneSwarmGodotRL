@@ -97,6 +97,7 @@ func configure_training(options: Dictionary) -> void:
 	grid.cone_length_voxels = clampi(options.get("cone_length_voxels", str(grid.cone_length_voxels)).to_int(), 1, 50)
 	grid.heat_decay_seconds = clampf(options.get("heat_decay_seconds", str(grid.heat_decay_seconds)).to_float(), 0.5, 600.0)
 	grid.heat_distance_falloff = clampf(options.get("heat_distance_falloff", str(grid.heat_distance_falloff)).to_float(), 0.0, 4.0)
+	grid.patrol_heat.revisit_seconds = clampf(options.get("patrol_revisit_seconds", str(grid.patrol_heat.revisit_seconds)).to_float(), 1.0, 600.0)
 	var predictions := clampi(options.get("mpc_prediction_horizon", str(mpc_prediction_horizon)).to_int(), 1, 50)
 	var replan_steps := clampi(options.get("mpc_execution_steps", str(mpc_execution_steps)).to_int(), 1, predictions)
 	var mode: String = options.get("action_mode", rl_action_mode)
@@ -108,6 +109,7 @@ func configure_training(options: Dictionary) -> void:
 		controller.patrol_heat_reward_weight = options.get("patrol_heat_reward_weight", str(controller.patrol_heat_reward_weight)).to_float()
 		controller.patrol_team_gain_reward_weight = options.get("patrol_team_gain_reward_weight", str(controller.patrol_team_gain_reward_weight)).to_float()
 		controller.patrol_drone_gain_reward_weight = options.get("patrol_drone_gain_reward_weight", str(controller.patrol_drone_gain_reward_weight)).to_float()
+		controller.patrol_revisit_reward_weight = options.get("patrol_revisit_reward_weight", str(controller.patrol_revisit_reward_weight)).to_float()
 	var scenario: String = options.get("scenario", "standard")
 	match scenario:
 		"open":

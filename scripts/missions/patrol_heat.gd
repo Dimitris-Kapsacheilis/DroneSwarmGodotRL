@@ -1,5 +1,7 @@
 extends RefCounted
 
+const MIN_REVISIT_STRENGTH := 0.2
+
 class SensorReading:
 	var strength: float
 	var drone_ids: Array[int] = []
@@ -11,6 +13,10 @@ var heat_percent := 0.0
 var total_heat := 0.0
 var warm_fraction_integral := 0.0
 var team_heat_gain := 0.0
+var revisit_events := 0
+var revisit_seconds := 12.0
+var _last_seen: Dictionary = {}
+var _revisited: Dictionary = {}
 var _drone_heat_gains: Dictionary = {}
 var _sensor_readings: Dictionary = {}
 var _collecting_readings := false
@@ -38,6 +44,12 @@ func begin_sensor_sample() -> void:
 	_collecting_readings = true
 
 func offer_sensor_heat(drone_id: int, cell: Vector3i, strength: float, decay_seconds: float) -> void:
+	if strength >= MIN_REVISIT_STRENGTH:
+		var last_seen: float = _last_seen.get(cell, elapsed)
+		if elapsed - last_seen >= revisit_seconds - 0.000001:
+			revisit_events += 1
+			_revisited[cell] = true
+		_last_seen[cell] = elapsed
 	if not _collecting_readings:
 		var gain := add_heat(cell, strength, decay_seconds)
 		team_heat_gain += gain
@@ -72,11 +84,16 @@ func finish_sensor_sample(decay_seconds: float) -> void:
 func get_drone_heat_gain(drone_id: int) -> float:
 	return _drone_heat_gains.get(drone_id, 0.0)
 
+func revisited_percent(traversable_count: int) -> float:
+	return 100.0 * _revisited.size() / maxi(1, traversable_count)
+
 func _credit_drone(drone_id: int, gain: float) -> void:
 	if gain > 0.0:
 		_drone_heat_gains[drone_id] = get_drone_heat_gain(drone_id) + gain
 
 func forget_cell(cell: Vector3i, decay_seconds: float) -> void:
+	_last_seen.erase(cell)
+	_revisited.erase(cell)
 	if not cells.has(cell):
 		return
 	_heat_seconds = maxf(0.0, _heat_seconds - (float(cells[cell]) - elapsed))
@@ -133,6 +150,9 @@ func reset() -> void:
 	total_heat = 0.0
 	warm_fraction_integral = 0.0
 	team_heat_gain = 0.0
+	revisit_events = 0
+	_last_seen.clear()
+	_revisited.clear()
 	_drone_heat_gains.clear()
 	_sensor_readings.clear()
 	_collecting_readings = false

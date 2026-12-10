@@ -6,6 +6,7 @@ import numpy as np
 from gymnasium.spaces import MultiDiscrete
 
 from evaluate import apply_recorded_options, predict_actions
+from patrol_eval import ScriptedSweep, fixed_window_scores, patrol_report
 from train_sb3 import ENV_OPTIONS
 
 
@@ -29,6 +30,7 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(args.patrol_heat_reward_weight, 100.0)
         self.assertEqual(args.patrol_team_gain_reward_weight, 0.0)
         self.assertEqual(args.patrol_drone_gain_reward_weight, 0.0)
+        self.assertEqual(args.patrol_revisit_reward_weight, 0.0)
 
     def test_macro_inference_does_not_sample_busy_drones(self):
         model = Mock()
@@ -41,3 +43,25 @@ class EvaluateTest(unittest.TestCase):
         self.assertFalse(model.predict.call_args.kwargs["deterministic"])
         predict_actions(model, states, ~np.ones(3, dtype=bool), MultiDiscrete([19]), deterministic=True)
         model.predict.assert_called_once()
+
+    def test_sweep_uses_safe_axes_and_does_not_command_busy_drones(self):
+        sweep = ScriptedSweep(dict(grid_size=[30, 30, 30], directional_obs_offset=3, action_mode="discrete",
+                                   discrete_step_cells=3), 2, np.random.default_rng(1))
+        obs = np.zeros((2, 24), dtype=np.float32)
+        obs[:, :3] = 0.5
+        obs[:, 3:10] = -1
+        obs[:, 8] = 1  # -Z is the only statically clear action.
+        np.testing.assert_array_equal(sweep.actions({"obs": obs}, np.array([True, False]), MultiDiscrete([7])), [[5], [6]])
+        obs[0, 15] = -1
+        np.testing.assert_array_equal(sweep.actions({"obs": obs}, np.array([True, False]), MultiDiscrete([7])), [[6], [6]])
+
+    def test_fixed_window_counts_missing_time_and_reports_paired_wins(self):
+        episode = dict(episode_timesteps=50, patrol_mean_heat_pct=10, patrol_mean_cold_pct=60,
+                       coverage_pct=20, patrol_revisited_pct=0.5, time_limit=False,
+                       hit_nfz=True, hit_obstacle=False, hit_teammate=False)
+        episode.update(fixed_window_scores(episode, 100))
+        self.assertEqual((episode["patrol_window_heat_pct"], episode["patrol_window_cold_pct"]), (5, 80))
+        full = {**episode, "patrol_window_heat_pct": 6, "time_limit": True}
+        report = patrol_report({("open", "a"): [episode], ("open", "sweep"): [full]},
+                               [("PPO", "a"), ("sweep", "sweep")], [101], 90, 30)
+        self.assertIn("PPO vs sweep: -1.00 pp window heat; higher on 0/1", report)

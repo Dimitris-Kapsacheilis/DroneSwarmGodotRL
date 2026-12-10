@@ -6,6 +6,8 @@ param(
     [int[]]$Seeds = @(101, 202, 303, 404, 505),
     [ValidateRange(1, 1000)][int]$Episodes = 1,
     [ValidateRange(1, 120)][int]$Speedup,
+    [ValidateRange(1, 2147483647)][int]$EpisodeTicks,
+    [ValidateRange(1.0, 600.0)][double]$RevisitSeconds,
     [ValidateRange(1024, 65535)][int]$Port = 11008,
     [ValidateSet('block', 'penalize')][string]$NfzMode,
     [string]$GodotPath = (Join-Path $env:USERPROFILE 'Documents\godot.exe'),
@@ -14,6 +16,7 @@ param(
     [string]$AirSimUrl,
     [switch]$CompareRandom,
     [switch]$CompareIdle,
+    [switch]$CompareSweep,
     [switch]$Stochastic
 )
 
@@ -48,8 +51,11 @@ if ($AirSimUrl) { $evalArgs += @('--airsim_url', $AirSimUrl) }
 if ($PSBoundParameters.ContainsKey('Speedup')) { $evalArgs += @('--speedup', $Speedup) }
 elseif ($Render) { $evalArgs += @('--speedup', 1) }
 if ($NfzMode) { $evalArgs += @('--nfz_training', $NfzMode) }
+if ($PSBoundParameters.ContainsKey('EpisodeTicks')) { $evalArgs += @('--max_episode_timesteps', $EpisodeTicks) }
+if ($PSBoundParameters.ContainsKey('RevisitSeconds')) { $evalArgs += @('--patrol_revisit_seconds', $RevisitSeconds.ToString([System.Globalization.CultureInfo]::InvariantCulture)) }
 if ($CompareRandom) { $evalArgs += '--compare_random' }
 if ($CompareIdle) { $evalArgs += '--compare_idle' }
+if ($CompareSweep) { $evalArgs += '--compare_sweep' }
 if ($Stochastic) { $evalArgs += '--stochastic' }
 
 Push-Location -LiteralPath $project
