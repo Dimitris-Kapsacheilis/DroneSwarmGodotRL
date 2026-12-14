@@ -4,29 +4,46 @@ The bridge is off in the main Godot scene unless you opt in. Godot is the source
 
 Start with the stand-alone test scene. It makes no RL connections and works before your mapper is running. It uses solid orange occupied leaves and smaller translucent teal free leaves. Unknown space is not rendered. **Free voxels** toggles the free layer. Press **M** or **Survey routes** to fly longer loops. In the shared arena, the demo separates the routes by sector and altitude and gives the drones different initial headings.
 
-## 1. Start AirSim And The Bridge In WSL
+## 1. Start AirSim And The Bridge On Ubuntu
 
-Keep Godot in Windows. Use two `Ubuntu-24.04` WSL terminals. The commands below use the existing AirSim and ROS Jazzy install on this computer.
+AirSim and the bridge run in Ubuntu. Godot can run on Ubuntu too, or on Windows if its project copy has the same `shared_arena.json`. These commands use the native checkout and AirSim install on this machine.
 
-In the first Ubuntu terminal, start AirSim with the supplied mirror settings. This does not replace your normal settings file:
+In the first Ubuntu terminal, start AirSim with the raised shared-arena camera. The launcher explicitly sets Unreal's High scalability preset (3) and full render resolution at 1600 x 900 by default; it does not change global settings:
 
 ```bash
-repo=/mnt/c/Users/Administrator/Documents/GitHub/DroneSwarmGodotRL
-bash "$repo/tools/airsim/start_airsim.sh"
+repo="$HOME/GitHub/DroneSwarmGodotRL"
+export AIRSIM_NH_DIR="$HOME/GitHub/obstacle-detection/AirSimBinaries/AirSimNH/LinuxNoEditor"
+bash "$repo/tools/airsim/start_airsim.sh" --shared-arena
 ```
 
-The launcher reduces Unreal's render quality to keep the overview and depth cameras usable on WSL's CPU Vulkan renderer (`llvmpipe`). It keeps the AirSim window visible and does not change global settings. Override the AirSim install directory with `AIRSIM_NH_DIR` if needed.
+For a CPU-limited WSL session, add `--low-quality`. Set `AIRSIM_RESX` and `AIRSIM_RESY` before launching to choose another window size. `AIRSIM_NH_DIR` can point at a different AirSimNH installation. The shared-arena camera is high above the neighborhood to frame the raised arena, so the distant city will still look flatter than it does from a street-level view.
 
-In the second Ubuntu terminal, start the v2 bridge. Stop the old `octomap_bridge_server.py` first if it already owns port 9080:
+In a second Ubuntu terminal, start the bridge with the shared arena and live depth map. Stop any previous bridge that owns port 9080 first. Install WebSockets once in the existing AirSim Python environment:
 
 ```bash
-repo=/mnt/c/Users/Administrator/Documents/GitHub/DroneSwarmGodotRL
+repo="$HOME/GitHub/DroneSwarmGodotRL"
 source /opt/ros/jazzy/setup.bash
-source ~/obstacle-detection-sim/ros2_ws/install/setup.bash
-~/obstacle-detection-sim/.venv/bin/python "$repo/tools/airsim/swarm_bridge.py"
+source "$HOME/GitHub/obstacle-detection/ros2_ws/install/setup.bash"
+source "$HOME/GitHub/obstacle-detection/obs_det_env/bin/activate"
+export ROS_DOMAIN_ID=42
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+python -m pip install "websockets>=14"
+python -u "$repo/tools/airsim/swarm_bridge.py" --shared-arena --live-map --publish-ros-topic /airsim/octomap
 ```
 
-Add `--without-map` for a drone-only check. The installed venv has `airsim`, `websockets` (14 or newer), `pyoctomap` and the sourced ROS message packages. AirSim uses RPC port 41451; Godot connects to `ws://127.0.0.1:9080` via WSL localhost forwarding. Keep the WebSocket listener local. Do not expose it on a public interface.
+This spawns the same fixed obstacles in AirSim and Godot, then fuses the drones' depth-camera scans into one live occupied/free map. The bridge sends it to Godot and publishes the same map to ROS for RViz at 1 Hz. It does not need a separate ROS map publisher. AirSim uses RPC port 41451; Godot connects to `ws://127.0.0.1:9080`. Keep the WebSocket listener local.
+
+In a third Ubuntu terminal, launch RViz with the same ROS domain:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source "$HOME/GitHub/obstacle-detection/ros2_ws/install/setup.bash"
+export ROS_DOMAIN_ID=42
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+rviz2
+```
+
+Set **Fixed Frame** to `map`, choose **Add → By display type → octomap_rviz_plugins/OccupancyGrid**, and set its topic to `/airsim/octomap`. Start the Godot scene and press **M** so the drones scan the arena; RViz updates as scans arrive.
 
 ## 2. Open The Test Or Main Scene In Windows
 
@@ -53,21 +70,33 @@ The bridge accepts up to 256 named drones. The actual usable count and update ra
 
 Use the shared arena to compare the same geometry in both simulators. Both read `scenes/airsim/shared_arena.json`, which defines a 30-meter floor and four fixed box obstacles. The main Godot scene uses those boxes for collision and voxel occupancy, without adding random obstacles or NFZs in this mode. The normal map remains the default. In AirSim the arena is placed above the neighborhood; the city backdrop is not imported into Godot. Live depth mapping limits returns to the arena so the backdrop does not fill the Godot map.
 
-1. Restart AirSim using `bash "$repo/tools/airsim/start_airsim.sh" --shared-arena` so its camera frames the raised arena.
+1. Start AirSim using `bash "$repo/tools/airsim/start_airsim.sh" --shared-arena` so its camera frames the raised arena. Use `--low-quality` only if the machine cannot keep up with the normal Unreal quality settings.
 2. In your separate Ubuntu bridge terminal, run:
 
    ```bash
-   repo=/mnt/c/Users/Administrator/Documents/GitHub/DroneSwarmGodotRL
-   ~/obstacle-detection-sim/.venv/bin/python -u "$repo/tools/airsim/swarm_bridge.py" --shared-arena --live-map
+   repo="$HOME/GitHub/DroneSwarmGodotRL"
+   source /opt/ros/jazzy/setup.bash
+   source "$HOME/GitHub/obstacle-detection/ros2_ws/install/setup.bash"
+   source "$HOME/GitHub/obstacle-detection/obs_det_env/bin/activate"
+   export ROS_DOMAIN_ID=42
+   export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+   python -u "$repo/tools/airsim/swarm_bridge.py" --shared-arena --live-map --publish-ros-topic /airsim/octomap
    ```
 
-3. In Windows Command Prompt, run:
+3. To run Godot on Ubuntu, use the included Linux build:
+
+   ```bash
+   repo="$HOME/GitHub/DroneSwarmGodotRL"
+   "$repo/DroneSwarm.x86_64" --path "$repo" -- --airsim_demo --airsim_drones=8 --airsim_shared_arena
+   ```
+
+   In Windows Command Prompt, run the matching command with the Windows project copy:
 
    ```cmd
    "C:\Users\Administrator\Documents\godot.exe" --path "C:\Users\Administrator\Documents\GitHub\DroneSwarmGodotRL" -- --airsim_demo --airsim_drones=8 --airsim_shared_arena
    ```
 
-   For the main scene, replace `--airsim_demo --airsim_drones=8` with `--airsim_bridge`, keeping `--airsim_shared_arena`.
+   Press **M** after the HUD shows **AirSim | 8 drones** to move the demo drones and build the live map. For the main scene, replace `--airsim_demo --airsim_drones=8` with `--airsim_bridge`, keeping `--airsim_shared_arena` and set **Num Drones** to 8.
 
 The bridge checks that Godot loaded the same manifest, then checks the position and scale it applied to each AirSim box. AirSim must expose a spawnable one-meter cube (the bridge looks for `Cube` or `SM_Cube`). Use `--arena-asset ASSET_NAME` and `--arena-cube-size METERS` for a different cube mesh. This matches the obstacle geometry, but AirSim is still a visual mirror rather than a second independent flight controller. See [AirSim's object-spawning API](https://microsoft.github.io/AirSim/api_docs/html/index.html).
 
@@ -78,8 +107,9 @@ The bridge checks that Godot loaded the same manifest, then checks the position 
 Use the following command **instead of** the bridge command in step 1. You do not need ROS or a separate map publisher in this mode. Stop the synthetic map publisher if you previously used it. If the bridge has already created drones, restart AirSim together with the bridge before running this command.
 
 ```bash
-repo=/mnt/c/Users/Administrator/Documents/GitHub/DroneSwarmGodotRL
-~/obstacle-detection-sim/.venv/bin/python -u "$repo/tools/airsim/swarm_bridge.py" --live-map
+repo="$HOME/GitHub/DroneSwarmGodotRL"
+source "$HOME/GitHub/obstacle-detection/obs_det_env/bin/activate"
+python -u "$repo/tools/airsim/swarm_bridge.py" --live-map
 ```
 
 Open the bridge test scene in Godot (step 2). The map starts empty. After the first depth scans, the bridge prints `Live OctoMap #1` and the occupied/free HUD counts increase. Press **M** to see it grow as the drones move. The bridge takes turns reading the mirrored drones' front depth cameras. It adds occupied evidence at measured surfaces and free evidence along the intervening sightlines. Out-of-range and missing readings stay unknown. Both the test and the main scene receive this same shared map.

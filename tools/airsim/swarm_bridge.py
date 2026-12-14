@@ -200,7 +200,7 @@ def start_ros_maps(topics, origin, limit, snapshots):
     return stop
 
 
-async def serve(args, snapshots, live_map=None, arena=None):
+async def serve(args, snapshots, live_map=None, arena=None, ros_publisher=None):
     from websockets.asyncio.server import serve as websocket_server
     from websockets.exceptions import ConnectionClosed
 
@@ -225,6 +225,7 @@ async def serve(args, snapshots, live_map=None, arena=None):
         index = 0
         next_warning = 0
         next_report = None
+        next_ros_publish = 0.0
         audited_revision = -1
         audit = None
         while True:
@@ -252,6 +253,16 @@ async def serve(args, snapshots, live_map=None, arena=None):
                     if started >= next_warning:
                         LOG.warning("Live OctoMap camera %s: %s", name, error)
                         next_warning = started + 5
+                if ros_publisher and revision and started >= next_ros_publish:
+                    try:
+                        leaves = await loop.run_in_executor(
+                            map_worker, ros_publisher.publish, live_map.tree, live_map.resolution, revision
+                        )
+                        LOG.info("Published live OctoMap #%d to %s (%d leaves)",
+                                 revision, args.publish_ros_topic, leaves)
+                    except Exception as error:
+                        LOG.warning("Could not publish live OctoMap to ROS: %s", error)
+                    next_ros_publish = loop.time() + 1 / args.publish_ros_hz
                 if loop.time() >= next_report:
                     if map_boxes and audited_revision != revision:
                         audit = await loop.run_in_executor(map_worker, lambda: audit_arena(
@@ -364,6 +375,10 @@ def main():
     parser.add_argument("--octomap-topic", action="append", metavar="STREAM=/TOPIC")
     parser.add_argument("--max-voxels", type=int, default=MAX_VOXELS)
     parser.add_argument("--live-map", action="store_true", help="Build one map from AirSim depth cameras, without ROS.")
+    parser.add_argument("--publish-ros-topic", metavar="/TOPIC",
+                        help="Also publish the live depth map as a ROS OctoMap for RViz.")
+    parser.add_argument("--publish-ros-hz", type=float, default=1.0,
+                        help="Maximum ROS OctoMap publish rate (default: 1 Hz).")
     parser.add_argument("--shared-arena", action="store_true", help="Spawn the same fixed box arena as Godot.")
     parser.add_argument("--arena-asset", help="Optionally override the AirSim cube mesh (default Cube or SM_Cube).")
     parser.add_argument("--arena-cube-size", type=float, default=1.0, help="Unscaled cube edge length in meters.")
@@ -396,6 +411,10 @@ def main():
             raise ValueError(f"--max-voxels must be 1 to {MAX_VOXELS}")
         if args.live_map and (args.mock or args.without_map or args.octomap_topic):
             raise ValueError("--live-map is separate from --mock, --without-map and ROS topics")
+        if args.publish_ros_topic and (not args.live_map or not args.publish_ros_topic.startswith("/")):
+            raise ValueError("--publish-ros-topic requires --live-map and an absolute topic name")
+        if not math.isfinite(args.publish_ros_hz) or not 0.1 <= args.publish_ros_hz <= 10:
+            raise ValueError("--publish-ros-hz must be between 0.1 and 10")
         if args.map_report_json and not args.live_map:
             raise ValueError("--map-report-json requires --live-map")
         if not math.isfinite(args.map_report_interval) or args.map_report_interval < 1:
@@ -410,6 +429,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     snapshots = {}
     stop = None
+    ros_publisher = None
+    ros_publisher_stop = None
     live_map = None
     if args.mock:
         for stream in (0, 1):
@@ -422,15 +443,22 @@ def main():
         live_map = LiveDepthMap(args.airsim_host, args.airsim_port, args.origin,
                                 args.map_resolution, args.map_range, args.map_stride,
                                 arena.bounds if arena else None, timeout=args.map_timeout)
+        if args.publish_ros_topic:
+            from ros_octomap import LiveOctomapPublisher
+
+            ros_publisher = LiveOctomapPublisher(args.publish_ros_topic)
+            ros_publisher_stop = ros_publisher.close
     elif not args.without_map:
         stop = start_ros_maps(topics, args.origin, args.max_voxels, snapshots)
     try:
-        asyncio.run(serve(args, snapshots, live_map, arena))
+        asyncio.run(serve(args, snapshots, live_map, arena, ros_publisher))
     except KeyboardInterrupt:
         pass
     finally:
         if stop:
             stop()
+        if ros_publisher_stop:
+            ros_publisher_stop()
 
 
 if __name__ == "__main__":
