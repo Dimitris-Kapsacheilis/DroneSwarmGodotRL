@@ -55,10 +55,6 @@ func apply_controller_settings() -> void:
 func cancel_flight() -> void:
 	for drone in swarm.drones:
 		drone.get_node("Navigator").cancel_current_target()
-		var controller: Node = drone.get_node("AIController3D")
-		controller.pending_waypoints.clear()
-		controller.pending_waypoint_index = 0
-		controller.executing_mpc_batch = false
 
 
 func set_heading(yaw: float) -> void:
@@ -154,7 +150,7 @@ func _keyboard_move() -> void:
 	if not is_instance_valid(drone) or get_viewport().gui_get_focus_owner() is LineEdit:
 		return
 	var direction := Vector3i(
-		_key(KEY_D) - _key(KEY_A), _key(KEY_E) - _key(KEY_Q), _key(KEY_S) - _key(KEY_W)
+		_key(KEY_D) - _key(KEY_A), _altitude_input(), _key(KEY_S) - _key(KEY_W)
 	)
 	if direction != Vector3i.ZERO:
 		_move(drone, direction)
@@ -162,6 +158,12 @@ func _keyboard_move() -> void:
 
 func _key(code: Key) -> int:
 	return int(Input.is_physical_key_pressed(code))
+
+func _altitude_input() -> int:
+	# Alternate keys allow climbing and descending while holding WASD.
+	var climb := _key(KEY_E) or Input.is_key_pressed(KEY_SPACE)
+	var descend := _key(KEY_Q) or Input.is_key_pressed(KEY_CTRL)
+	return int(climb) - int(descend)
 
 
 func _move(drone: Node3D, offset: Vector3i) -> void:

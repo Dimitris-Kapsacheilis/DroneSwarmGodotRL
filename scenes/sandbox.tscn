@@ -46,15 +46,19 @@ process_mode = 4
 visible = false
 
 [node name="SubViewport" parent="MultiViewContainer/View1" index="0"]
+size = Vector2i(2, 2)
 render_target_update_mode = 0
 
 [node name="SubViewport" parent="MultiViewContainer/View2" index="0"]
+size = Vector2i(2, 2)
 render_target_update_mode = 0
 
 [node name="SubViewport" parent="MultiViewContainer/View3" index="0"]
+size = Vector2i(2, 2)
 render_target_update_mode = 0
 
 [node name="SubViewport" parent="MultiViewContainer/View4" index="0"]
+size = Vector2i(2, 2)
 render_target_update_mode = 0
 
 [node name="CanvasLayer" parent="." index="12"]

@@ -71,6 +71,11 @@ func _check_avoidance() -> void:
 		quit(1)
 		return
 
+	if not _check_rolling_plan(grid, swarm, drone, controller):
+		push_error("A rejected extension must preserve the safe prefix, and a blocked commitment must clear it.")
+		quit(1)
+		return
+
 	for mission in ["coverage", "patrol"]:
 		grid.mission = mission
 		if not _check_failure(swarm, obstacle, 200.0, "hit_obstacle") or not _check_failure(swarm, teammate, 180.0, "hit_teammate"):
@@ -97,9 +102,9 @@ func _check_nfz_entry(grid: GridManager, swarm: Node, drone: Node3D, controller:
 		return false
 	for agent in swarm.drones:
 		var agent_controller: Node = agent.get_node("AIController3D")
-		if not agent_controller.get_done() or not agent_controller.get_terminal_info()["hit_nfz"]:
+		if not agent_controller.get_done() or agent_controller.get_terminal_info()["hit_nfz"] != (agent == drone):
 			return false
-		if not is_equal_approx(agent_controller.get_reward(), -25.0):
+		if not is_equal_approx(agent_controller.get_reward(), -25.0 if agent == drone else 0.0):
 			return false
 	return true
 
@@ -115,3 +120,54 @@ func _check_failure(swarm: Node, collider: Node, magnitude: float, metric: Strin
 		if not controller.get_terminal_info()[metric]:
 			return false
 	return true
+
+
+func _check_rolling_plan(grid: GridManager, swarm: Node, drone: Node3D, controller: Node) -> bool:
+	for agent in swarm.drones:
+		agent.get_node("AIController3D").reset()
+		agent.reset_flight_state(Vector3(22.5, 22.5, 22.5))
+	drone.reset_flight_state(Vector3(5.5, 5.5, 5.5))
+	grid.reset_grid()
+	controller.configure_actions("trajectory", 20, 3, 1)
+	var action := {}
+	for i in range(20):
+		# Three forward moves followed by seventeen immediate reversals.
+		action["step_%02d" % i] = 0 if i < 3 else i % 2
+	controller.set_action(action)
+	if controller.committed_count != 3 or controller.published_plan.size() != 20:
+		return false
+	if not is_equal_approx(controller.get_reward(), -0.01) or not is_zero_approx(controller.get_reward()):
+		return false
+	drone.get_node("Navigator")._physics_process(1.0 / 60.0)
+	controller._physics_process(1.0 / 60.0)
+	if controller.committed_count != 2 or not controller.is_ready_for_decision():
+		return false
+	grid.blocked_cells[Vector3i(9, 5, 5)] = true
+	controller.set_action(action)
+	if controller.committed_count != 2 or not controller.is_ready_for_decision():
+		return false
+	grid.blocked_cells[Vector3i(7, 5, 5)] = true
+	controller.set_action(action)
+	if not controller.published_plan.is_empty() or controller.committed_count != 0:
+		return false
+
+	# A map update between acceptance and movement must retire both queues
+	# without crediting arrival or consuming a second policy action.
+	grid.reset_grid()
+	controller.set_action(action)
+	var start := drone.global_position
+	if not controller.executing_mpc_batch:
+		return false
+	grid.register_blocked_cell(controller.published_plan[0])
+	drone.get_node("Navigator")._physics_process(1.0 / 60.0)
+	controller._physics_process(1.0 / 60.0)
+	if drone.global_position != start or not controller.is_ready_for_decision() or controller._safety_aborts != 1:
+		return false
+	if not controller.published_plan.is_empty() or not controller.pending_waypoints.is_empty():
+		return false
+	grid.reset_grid()
+	controller.set_action(action)
+	if not controller.executing_mpc_batch:
+		return false
+	swarm.reset_swarm_pos()
+	return controller.published_plan.is_empty() and controller.is_ready_for_decision()

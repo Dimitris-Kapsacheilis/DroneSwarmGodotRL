@@ -130,13 +130,16 @@ func populate_blocked_cells(grid_manager: GridManager) -> void:
 			min_x = minf(min_x, p.x); max_x = maxf(max_x, p.x)
 			min_z = minf(min_z, p.y); max_z = maxf(max_z, p.y)
 
-		var min_coord = grid_manager.world_to_grid(Vector3(min_x, zone.min_altitude, min_z))
-		var max_coord = grid_manager.world_to_grid(Vector3(max_x, zone.max_altitude, max_z))
-
-		for x in range(clampi(min_coord.x, 0, grid_size.x - 1), clampi(max_coord.x + 1, 0, grid_size.x)):
-			for z in range(clampi(min_coord.z, 0, grid_size.z - 1), clampi(max_coord.z + 1, 0, grid_size.z)):
-				var world_p := grid_manager.grid_to_world(Vector3i(x, 0, z))
-				if not Geometry2D.is_point_in_polygon(Vector2(world_p.x, world_p.z), points):
+		var first := grid_manager.world_to_grid(Vector3(min_x, zone.min_altitude, min_z)).max(Vector3i.ZERO)
+		var last := grid_manager.world_to_grid(Vector3(max_x, zone.max_altitude, max_z)).min(grid_size - Vector3i.ONE)
+		# Match NoFlyZone.contains_position on all three axes. Bounds
+		# are inclusive, but only centers inside the volume are marked.
+		for x in range(first.x, last.x + 1):
+			for z in range(first.z, last.z + 1):
+				var center := grid_manager.grid_to_world(Vector3i(x, 0, z))
+				if not Geometry2D.is_point_in_polygon(Vector2(center.x, center.z), points):
 					continue
-				for y in range(clampi(min_coord.y, 0, grid_size.y - 1), clampi(max_coord.y + 1, 0, grid_size.y)):
-					grid_manager.nfz_cells[Vector3i(x, y, z)] = true
+				for y in range(first.y, last.y + 1):
+					var altitude := (float(y) + 0.5) * grid_manager.cell_size
+					if altitude >= zone.min_altitude and altitude <= zone.max_altitude:
+						grid_manager.nfz_cells[Vector3i(x, y, z)] = true

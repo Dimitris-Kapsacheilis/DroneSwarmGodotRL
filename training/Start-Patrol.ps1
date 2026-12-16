@@ -15,6 +15,7 @@ param(
     [ValidateRange(0, 1000000)][double]$RevisitRewardWeight = 300.0,
     [ValidateSet('cuda', 'cpu', 'auto')][string]$Device = 'cuda',
     [string]$Experiment,
+    [ValidateSet('standard', 'open', 'cluttered', 'forest')][string]$Scenario = 'standard',
     [string]$ResumeFrom,
     [ValidateRange(0.00000001, 1.0)][double]$ResumeLearningRate = 0.00005,
     [string]$GodotPath = (Join-Path $env:USERPROFILE 'Documents\godot.exe'),
@@ -41,8 +42,8 @@ $GodotPath = (Resolve-Path -LiteralPath $GodotPath).Path
 if ($Render -and -not $PSBoundParameters.ContainsKey('Speedup')) { $Speedup = 1 }
 $rolloutSteps = 512
 if ($Smoke) {
-    $Steps = 12
     $EpisodeTicks = 8
+    $Steps = 3 * $EpisodeTicks
     $rolloutSteps = 8
     $LogEvery = 1
 }
@@ -53,8 +54,8 @@ $invariant = [System.Globalization.CultureInfo]::InvariantCulture
 
 $trainArgs = @(
     '--godot_path', $GodotPath, '--device', $Device, '--speedup', $Speedup, '--port', $Port, '--seed', $Seed,
-    '--scenario', 'standard', '--mission', 'patrol', '--action_mode', 'bounded_routes',
-    '--macro_actions', '--mpc_prediction_horizon', '20', '--mpc_execution_steps', '1',
+    '--scenario', $Scenario, '--mission', 'patrol', '--action_mode', 'trajectory',
+    '--macro_actions', '--mpc_prediction_horizon', '20', '--mpc_execution_steps', '3',
     '--action_repeat', '1', '--max_episode_timesteps', $EpisodeTicks, '--n_steps', $rolloutSteps,
     '--heat_decay_seconds', $HeatDecaySeconds.ToString($invariant), '--gamma', $Gamma.ToString($invariant),
     '--patrol_heat_reward_weight', $HeatRewardWeight.ToString($invariant),

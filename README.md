@@ -1,5 +1,7 @@
 # Drone Swarm RL
 
+Choose the dense forest environment in Godot or from the training CLI. See [Training maps](docs/training_maps.md) for setup and commands.
+
 Train three simulated drones in a shared 3D voxel grid with Godot 4.3, Godot RL Agents, and Stable-Baselines3 PPO. The drones share a policy while each controller observes and acts from its own position.
 
 | Mission | Objective | Default sensor |
@@ -11,6 +13,8 @@ The explicit `box`, `cone`, and `legacy` sensors work with either mission. With 
 The cone extends five voxels forward by default. Change **Cone Length Voxels** on **GridManager**. Set **MPC Prediction Horizon** and **MPC Execution Steps** under **Trajectory MPC** on the root of `scenes/swarm_test.tscn`.
 
 Coverage shows the total coverage percentage and builds up each drone's voxel trail on revisits. Patrol shows the current heat percentage and the heat score, the sum of heat across voxels. Its shared voxel trail fades as the underlying heat decays.
+
+The default [trajectory policy](docs/rl_interface.md#rolling-trajectories) predicts 20 adjacent voxels with a GRU, commits three and executes one before replanning. Teammates observe the latest published plan. Start a fresh checkpoint for this action space.
 
 ## Swarm Sandbox
 

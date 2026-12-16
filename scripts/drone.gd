@@ -166,6 +166,9 @@ func reset_flight_state(pos: Vector3, rot: Vector3 = Vector3.ZERO) -> void:
 	clear_targets()
 	is_leader = false
 	reset_battery()
+	var navigator := get_node_or_null("Navigator")
+	if navigator and navigator.has_method("reset_rl_stats"):
+		navigator.reset_rl_stats()
 
 func get_battery_ratio() -> float:
 	if max_battery <= 0.0:

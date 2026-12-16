@@ -19,6 +19,7 @@ class Decision:
     reward: float = 0.0
     ticks: int = 0
     discount: float = 1.0
+    episode_start: bool = False
 
     def tick(self, reward, gamma):
         self.reward += self.discount * float(reward)
@@ -26,10 +27,11 @@ class Decision:
         self.ticks += 1
 
 
-def episode_advantages(decisions, gae_lambda):
-    """Use gamma and lambda per sync tick. The episode cap is a finite horizon."""
+def episode_advantages(decisions, gae_lambda, last_value=0.0):
+    """GAE for one drone up to a true terminal or a bootstrapped boundary."""
     advantages = np.empty(len(decisions), dtype=np.float32)
-    next_value = next_advantage = 0.0
+    next_value = last_value
+    next_advantage = 0.0
     for index in reversed(range(len(decisions))):
         sample = decisions[index]
         delta = sample.reward + sample.discount * next_value - sample.value
@@ -39,7 +41,38 @@ def episode_advantages(decisions, gae_lambda):
     return advantages
 
 
+class DecisionBuffer(DictRolloutBuffer):
+    def get(self, batch_size=None):
+        # Asynchronous rollouts need not divide evenly. SB3 skips advantage
+        # normalization on a singleton, giving it a disproportionate update.
+        if batch_size is not None:
+            while batch_size < self.buffer_size and self.buffer_size % batch_size == 1:
+                batch_size += 1
+        return super().get(batch_size)
+
+
 class MacroPPO(PPO):
+    def _update_current_progress_remaining(self, num_timesteps, total_timesteps):
+        # Schedule the update at the start of its decision batch. A short run
+        # can otherwise spend its only update at zero learning rate.
+        super()._update_current_progress_remaining(num_timesteps - self.rollout_buffer.buffer_size, total_timesteps)
+
+    @torch.no_grad()
+    def _bootstrap_values(self, obs):
+        return self.policy.predict_values(obs_as_tensor(obs, self.device)).cpu().numpy().reshape(-1)
+
+    def _terminal_values(self, infos):
+        # VecEnv has already reset. Only timeouts have a continuation value.
+        values = np.zeros(len(infos), dtype=np.float32)
+        indices = [i for i, info in enumerate(infos) if info.get("TimeLimit.truncated", False)]
+        if indices:
+            terminal = {
+                key: np.stack([infos[i]["terminal_observation"][key] for i in indices])
+                for key in self.observation_space.spaces
+            }
+            values[indices] = self._bootstrap_values(terminal)
+        return values
+
     def collect_rollouts(self, env, callback, rollout_buffer, n_rollout_steps):
         self.policy.set_training_mode(False)
         callback.on_rollout_start()
@@ -55,9 +88,9 @@ class MacroPPO(PPO):
             actions = self._choose_actions(ready, pending)
             self._last_obs, rewards, dones, infos = env.step(actions)
             sync_ticks += 1
-            ready = np.array([info.get("decision_ready") is True for info in infos])
             if any("decision_ready" not in info for info in infos):
                 raise RuntimeError("Godot did not send decision readiness. Enable macro actions in a current build.")
+            ready = np.array([info["decision_ready"] for info in infos], dtype=bool)
             if dones.any() != dones.all():
                 raise RuntimeError("Macro PPO requires one shared world with simultaneous episode resets.")
 
@@ -76,14 +109,19 @@ class MacroPPO(PPO):
                 return False
             self._update_info_buffer(infos, dones)
             if dones.all():
-                trajectories.extend(episode)
+                trajectories.extend(zip(episode, self._terminal_values(infos)))
                 if collected >= target:
                     break
                 episode = [[] for _ in range(count)]
                 ready.fill(True)
+            elif collected >= target and ready.all():
+                # All actions have finished under the collecting policy. The
+                # next rollout can start here without a reset or stale actions.
+                trajectories.extend(zip(episode, self._bootstrap_values(self._last_obs)))
+                break
 
-        self._load_decisions(trajectories)
-        durations = [item.ticks for trajectory in trajectories for item in trajectory]
+        rollout_buffer = self._load_decisions(trajectories)
+        durations = [item.ticks for trajectory, _ in trajectories for item in trajectory]
         self.logger.record("macro/sync_ticks", sync_ticks)
         self.logger.record("macro/decisions", collected)
         self.logger.record("macro/mean_duration_ticks", float(np.mean(durations)))
@@ -112,21 +150,27 @@ class MacroPPO(PPO):
         for row, index in enumerate(indices):
             pending[index] = Decision(
                 {key: obs[row] for key, obs in states.items()}, sampled[row], float(values[row]), float(log_probs[row]),
+                episode_start=bool(self._last_episode_starts[index]),
             )
         return actions
 
     def _load_decisions(self, trajectories):
-        flat = [item for trajectory in trajectories for item in trajectory]
+        flat = [item for trajectory, _ in trajectories for item in trajectory]
         size = len(flat)
-        buffer = DictRolloutBuffer(size, self.observation_space, self.action_space, self.device, n_envs=1)
+        buffer = DecisionBuffer(size, self.observation_space, self.action_space, self.device, n_envs=1,
+                                gamma=self.gamma, gae_lambda=self.gae_lambda)
         for key in buffer.observations:
             buffer.observations[key][:, 0] = np.stack([item.obs[key] for item in flat])
         buffer.actions[:, 0] = np.asarray([item.action for item in flat]).reshape(size, -1)
         buffer.rewards[:, 0] = [item.reward for item in flat]
+        buffer.episode_starts[:, 0] = [item.episode_start for item in flat]
         buffer.values[:, 0] = [item.value for item in flat]
         buffer.log_probs[:, 0] = [item.log_prob for item in flat]
-        buffer.advantages[:, 0] = np.concatenate([episode_advantages(track, self.gae_lambda) for track in trajectories])
+        buffer.advantages[:, 0] = np.concatenate([
+            episode_advantages(track, self.gae_lambda, last_value) for track, last_value in trajectories
+        ])
         buffer.returns = buffer.advantages + buffer.values
         buffer.pos = size
         buffer.full = True
         self.rollout_buffer = buffer
+        return buffer

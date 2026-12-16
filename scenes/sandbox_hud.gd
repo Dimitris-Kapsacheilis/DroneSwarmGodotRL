@@ -83,7 +83,11 @@ func _build() -> void:
 	drone_picker = _choice("Inspect drone", [], 0, _select_drone, false)
 	_refresh_drones()
 	motion_picker = _choice("Movement", ["Idle", "Keyboard", "Random"], 0, _movement_changed)
-	motion_picker.tooltip_text = "Keyboard: WASD to move, Q/E to descend or climb."
+	motion_picker.tooltip_text = "Keyboard: WASD to move, Space/E to climb, Ctrl/Q to descend."
+	var flight_hint := Label.new()
+	flight_hint.text = "WASD move  |  Space / E climb  |  Ctrl / Q descend"
+	flight_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	stack.add_child(flight_hint)
 	_number("Speed (m/s)", 1, 100, 1, world.flight_speed, func(value):
 		world.flight_speed = value
 		world.apply_controller_settings()

@@ -93,7 +93,15 @@ class TrainingDiagnostics(BaseCallback):
             self.logger.log(" | ".join(parts))
 
     def _on_rollout_end(self):
-        failures = [episode["hit_nfz"] for episode in self.model.ep_info_buffer if "hit_nfz" in episode]
+        coverage = [episode["coverage_pct"] for episode in self.model.ep_info_buffer if "coverage_pct" in episode]
+        if coverage:
+            print(f"[Rollout] Recent completed episode coverage: {float(np.mean(coverage)):.2f}%", flush=True)
+        # The reason is shared, but hit_nfz belongs only to the entering drone.
+        # Counting individual flags alone reports 33% even if every trial fails.
+        failures = [
+            str(episode.get("termination_reason", "")).startswith("NFZ Violation") or episode["hit_nfz"]
+            for episode in self.model.ep_info_buffer if "hit_nfz" in episode
+        ]
         if failures:
             self.logger.record("rollout/nfz_violation_pct", 100.0 * float(np.mean(failures)))
         for key in self.rollout_keys:
@@ -108,8 +116,22 @@ class TrainingDiagnostics(BaseCallback):
             self.logger.record("actions/clipped_first_xyz_pct", 100.0 * float(clipped[..., :3].mean()))
         else:
             count = int(space.n if isinstance(space, spaces.Discrete) else space.nvec[0])
+            if self.worlds[0].get("action_mode") == "trajectory":
+                # Locked moves were sampled on a previous decision. Separate
+                # new commitments from the much longer tentative proposal.
+                horizon = actions.shape[-1]
+                committed = self.worlds[0]["trajectory_execution_waypoints"]
+                obs = self.model.rollout_buffer.observations["obs"]
+                free = obs[..., -4 * horizon + 3::4] <= 0.5
+                fresh = actions[..., :committed][free[..., :committed]]
+                self._log_directions("commit", fresh, count)
+                actions = actions[free]
+            self._log_directions("discrete", actions, count)
+
+    def _log_directions(self, label, actions, count):
+        if actions.size:
             for index in range(count):
-                self.logger.record(f"actions/discrete_{index}_pct", 100.0 * float((actions == index).mean()),
+                self.logger.record(f"actions/{label}_{index}_pct", 100.0 * float((actions == index).mean()),
                                    exclude=("stdout", "log"))
 
     def _on_training_end(self):

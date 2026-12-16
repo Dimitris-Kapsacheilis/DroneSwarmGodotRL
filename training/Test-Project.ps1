@@ -40,8 +40,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Python unit tests failed.' }
 
     Invoke-GodotCheck grid_state -Headless
+    Invoke-GodotCheck grid_navigation -Headless
+    Invoke-GodotCheck forest_map -Headless
+    Invoke-GodotCheck sensor_occlusion -Headless
+    Invoke-GodotCheck individual_penalties -Headless
     Invoke-GodotCheck shared_arena -Headless -UserArgs @('--airsim_shared_arena')
     Invoke-GodotCheck avoidance -Headless
+    Invoke-GodotCheck controller_learning -Headless
     & $python -u training/check_env.py --godot_path $GodotPath --port $Port
     if ($LASTEXITCODE -ne 0) { throw 'Godot/Python integration checks failed.' }
 

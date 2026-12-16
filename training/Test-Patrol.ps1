@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Run,
     [string[]]$Checkpoints,
-    [ValidateSet('open', 'standard', 'cluttered')][string[]]$Scenarios,
+    [ValidateSet('open', 'standard', 'cluttered', 'forest')][string[]]$Scenarios,
     [int[]]$Seeds = @(101, 202, 303, 404, 505),
     [ValidateRange(1, 1000)][int]$Episodes = 1,
     [ValidateRange(1, 120)][int]$Speedup,

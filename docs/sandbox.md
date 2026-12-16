@@ -8,7 +8,7 @@ The initial view is one idle drone with live patrol heat. On **Sensor**, choose 
 
 ## Move and Edit
 
-On **Flight**, choose **Idle**, **Keyboard**, or **Random**. Keyboard mode moves the selected drone with `W`/`A`/`S`/`D` and changes altitude with `Q`/`E`. The heading control rotates the sensor while stationary. Speed controls Navigator flight speed. The Close, Top, Side, and Map cameras and distance control change only the view.
+On **Flight**, choose **Idle**, **Keyboard**, or **Random**. In Keyboard mode, use `W`/`A`/`S`/`D` to move, `Space` or `E` to climb, and `Ctrl` or `Q` to descend. Hold a key to continue moving. The heading control rotates the sensor while stationary. Speed controls Navigator flight speed. The Close, Top, Side, and Map cameras and distance control change only the view.
 
 On **Scene**, set drone, obstacle, and NFZ counts. Count or seed changes rebuild the layout and clear trail history. Reusing the same seed and counts gives the same layout. **Reset layout** also recovers from a collision during manual or random flight.
 

@@ -1,24 +1,27 @@
 from copy import copy
 
 import numpy as np
+import torch
 from gymnasium import spaces
 
-from evaluate import hold_action
 from train_sb3 import METRIC_NAMES, build_parser, open_environment
+from trajectory_policy import TrajectoryPolicy
 
 
 def check_episode(args):
+    args = copy(args)
+    args.action_mode = "local_step"
     with open_environment(args, ("--script", "res://training/tests/short_episode.gd")) as env:
         start = env.reset()["obs"]
         second_reset = env.reset()["obs"]
         assert env.num_envs == 3
-        assert start.shape == (3, 275) and np.isfinite(start).all()
-        assert env.action_space.shape == (60,)
+        assert start.shape == (3, 111) and np.isfinite(start).all()
+        assert env.action_space.shape == (3,)
         assert not np.array_equal(start[:, :3], second_reset[:, :3])
 
         terminals = 0
         for _ in range(32):
-            hold = hold_action(second_reset[:, :3], np.array([30, 30, 30]), env.action_space.shape[0])
+            hold = np.zeros((3, 3), dtype=np.float32)
             obs, rewards, dones, infos = env.step(hold)
             assert np.isfinite(obs["obs"]).all() and np.isfinite(rewards).all()
             if not dones.any():
@@ -32,7 +35,7 @@ def check_episode(args):
                 assert set(METRIC_NAMES) <= info.keys()
                 assert info["battery_depleted"] and not info["is_success"]
                 terminal = info["terminal_observation"]["obs"]
-                assert terminal.shape == (275,) and terminal[7] == 0.0
+                assert terminal.shape == (111,) and terminal[7] == 0.0
             second_reset = obs["obs"]
             terminals += 1
             if terminals == 2:
@@ -42,6 +45,7 @@ def check_episode(args):
 
 def check_patrol_time_limit(args):
     patrol = copy(args)
+    patrol.action_mode = "local_step"
     patrol.mission = "patrol"
     patrol.sensor_shape = "cone"
     patrol.scenario = "open"
@@ -53,8 +57,8 @@ def check_patrol_time_limit(args):
     patrol.patrol_drone_gain_reward_weight = 450.0
     with open_environment(patrol) as env:
         obs = env.reset()
-        assert env.action_space.shape == (3,) and obs["obs"].shape == (3, 104)
-        hold = hold_action(obs["obs"][:, :3], np.array([30, 30, 30]), env.action_space.shape[0])
+        assert env.action_space.shape == (3,) and obs["obs"].shape == (3, 111)
+        hold = np.zeros((3, 3), dtype=np.float32)
         returns = np.zeros(env.num_envs)
         for step in range(1, patrol.max_episode_timesteps + 1):
             obs, rewards, dones, infos = env.step(hold)
@@ -83,6 +87,7 @@ def check_patrol_time_limit(args):
 
 def check_motion_feedback(args):
     motion = copy(args)
+    motion.action_mode = "discrete"
     motion.mission = "patrol"
     motion.scenario = "open"
     motion.max_episode_timesteps = 8
@@ -94,22 +99,80 @@ def check_motion_feedback(args):
         cells = np.floor(obs[:, :3] * grid).astype(int)
         candidate = None
         for direction in np.concatenate((np.eye(3, dtype=int), -np.eye(3, dtype=int))):
-            route = cells[0] + np.arange(5)[:, None] * direction
+            route = cells[0] + np.arange(4)[:, None] * direction
             if (route < 0).any() or (route >= grid).any():
                 continue
             if np.linalg.norm(route[:, None] - cells[1:], axis=-1).min() > 5.0:
                 candidate = route[-1]
                 break
-        assert candidate is not None, "The motion fixture needs a clear four-cell segment"
-        action = hold_action(obs[:, :3], grid, 3)
-        action[0] = 2 * candidate / (grid - 1) - 1
+        assert candidate is not None, "The motion fixture needs a clear three-cell segment"
+        action = np.full((3, 1), 6, dtype=np.int64)
+        action[0] = 2 * np.abs(direction).argmax() + int(direction.sum() < 0)
         next_obs, _, _, _ = env.step(action)
         assert not np.array_equal(obs[0, :3], next_obs["obs"][0, :3])
         assert np.dot(next_obs["obs"][0, 3:6], candidate - cells[0]) > 0.0
         for _ in range(motion.max_episode_timesteps - 1):
-            action = hold_action(next_obs["obs"][:, :3], grid, 3)
+            action.fill(6)
             next_obs, _, dones, infos = env.step(action)
         assert dones.all() and infos[0]["busy_action_pct"] > 0.0
+
+
+def check_trajectory(args):
+    trial = copy(args)
+    trial.action_mode = "trajectory"
+    trial.scenario = "open"
+    trial.mission = "patrol"
+    trial.macro_actions = True
+    trial.action_repeat = 4
+    trial.max_episode_timesteps = 4
+    trial.mpc_prediction_horizon = 20
+    trial.mpc_execution_steps = 3
+    script = ("--script", "res://training/tests/short_episode.gd", "--local-step-fixture")
+    with open_environment(trial, script) as env:
+        np.testing.assert_array_equal(env.action_space.nvec, [6] * 20)
+        start = env.reset()["obs"]
+        assert start.shape == (3, 440)
+        assert not start[:, -80:].any()
+        action = np.zeros((3, 20), dtype=np.int64)
+        action[0, :3] = [0, 4, 2]  # +X, +Z, +Y
+        moved, _, dones, infos = env.step(action)
+        assert not dones.any() and infos[0]["decision_ready"]
+        obs = moved["obs"]
+        np.testing.assert_allclose((obs[0, :3] - start[0, :3]) * 30, [1, 0, 0], atol=1e-5)
+        own = obs[0, -80:].reshape(20, 4)
+        np.testing.assert_array_equal(own[:2], [[0, 0, 1, 1], [0, 1, 0, 1]])
+        np.testing.assert_array_equal(own[2:, 3], [-1] * 17 + [0])
+        # Exercise the actual bridge layout with both sampling and PPO replay.
+        policy = TrajectoryPolicy(env.observation_space, env.action_space, lambda _: 1e-4, net_arch=[32])
+        state = {"obs": torch.from_numpy(obs)}
+        with torch.no_grad():
+            sampled, values, old_scores = policy(state)
+            replay_values, scores, entropy = policy.evaluate_actions(state, sampled.float())
+            np.testing.assert_array_equal(sampled[0, :2].numpy(), [4, 2])
+            cells = torch.floor(state["obs"][:, None, :3] * 30) + policy.directions[sampled].cumsum(1)
+            assert ((cells >= 0) & (cells < 30)).all()
+            torch.testing.assert_close(replay_values, values)
+            torch.testing.assert_close(scores, old_scores)
+            assert torch.isfinite(entropy).all()
+        # Each peer sees the actual turn, including the just-reached point, in distance order.
+        for observer in (1, 2):
+            plans = obs[observer, 95:335].reshape(3, 20, 4)
+            expected = obs[0, :3] - obs[observer, :3]
+            peer = next(plan for plan in plans if np.allclose(plan[0, :3], expected, atol=1e-6))
+            np.testing.assert_array_equal(peer[:, 3], [0.5, 1, 1] + [-1] * 17)
+            np.testing.assert_allclose(np.diff(peer[:, :3], axis=0) * 30,
+                                       [[0, 0, 1], [0, 1, 0]] + [[1, 0, 0]] * 17, atol=1e-5)
+        # Contradict the two locked actions. Godot must preserve them and commit a new third.
+        action[0, :3] = [1, 1, 5]
+        moved, _, _, _ = env.step(action)
+        obs = moved["obs"]
+        np.testing.assert_allclose((obs[0, :3] - start[0, :3]) * 30, [1, 0, 1], atol=1e-5)
+        np.testing.assert_array_equal(obs[0, -80:-72], [0, 1, 0, 1, 0, 0, -1, 1])
+        moved, _, _, _ = env.step(action)
+        np.testing.assert_allclose((moved["obs"][0, :3] - start[0, :3]) * 30, [1, 1, 1], atol=1e-5)
+        reset, _, done, infos = env.step(action)
+        assert done.all() and not reset["obs"][:, -80:].any()
+        assert infos[0]["started_moves"] == 4 and infos[0]["busy_actions"] == 0
 
 
 def check_local_step(args):
@@ -216,6 +279,8 @@ def check_bounded_routes(args):
 
 
 if __name__ == "__main__":
+    torch.set_num_threads(1)
+    torch.manual_seed(1)
     parser = build_parser()
     args = parser.parse_args()
     if not args.godot_path or args.action_repeat != 1:
@@ -224,7 +289,8 @@ if __name__ == "__main__":
     np.testing.assert_array_equal(first, check_episode(args))
     check_patrol_time_limit(args)
     check_motion_feedback(args)
+    check_trajectory(args)
     check_local_step(args)
     check_discrete_step(args)
     check_bounded_routes(args)
-    print("Passed seeded resets, heat and motion feedback, continuous/discrete moves, bounded routes, shared failure, and time limits.")
+    print("Passed seeded resets, heat and motion feedback, continuous/discrete moves, rolling trajectories, bounded routes, shared failure, and time limits.")

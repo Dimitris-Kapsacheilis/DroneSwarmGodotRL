@@ -114,13 +114,6 @@ func reset_swarm_pos() -> void:
 		var drone = drones[i]
 		drone.reset_flight_state(spawn_positions[i])
 
-		var nav = drone.get_node_or_null("Navigator")
-		if is_instance_valid(nav):
-			if nav.has_method("cancel_current_target"):
-				nav.cancel_current_target()
-			if nav.has_method("reset_rl_stats"):
-				nav.reset_rl_stats()
-
 func _find_spawn_positions(count: int) -> Array[Vector3]:
 	var result: Array[Vector3] = []
 	if not is_instance_valid(grid_manager):
@@ -161,8 +154,20 @@ func _try_spawn_cell(coord: Vector3i, positions: Array[Vector3]) -> void:
 	if not grid_manager.is_cell_strictly_free(coord):
 		return
 	var candidate: Vector3 = grid_manager.grid_to_world(coord)
+	# A free voxel can still be inside the planner's clearance radius. From
+	# there even the first sample of a move directly away can be rejected.
+	var clearance := 0.0
+	if is_rl_training and positions.size() < drones.size():
+		var controller := drones[positions.size()].get_node_or_null("AIController3D")
+		if controller and controller.has_method("required_clearance"):
+			# Use the largest interval requirement so the same seed gives
+			# the same spawns for policies and idle baselines of any horizon.
+			clearance = controller.required_clearance(controller.mpc_prediction_horizon - 1)
+			for body in get_tree().get_nodes_in_group("obstacles"):
+				if body is Node3D and not body.is_queued_for_deletion() and candidate.distance_to(body.global_position) < clearance:
+					return
 	for other in positions:
-		if candidate.distance_squared_to(other) < min_drone_spawn_distance ** 2 or candidate == other:
+		if candidate.distance_squared_to(other) < maxf(min_drone_spawn_distance, clearance) ** 2 or candidate == other:
 			return
 	positions.append(candidate)
 

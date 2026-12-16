@@ -18,6 +18,7 @@ from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
 from checkpoints import AtomicCheckpointCallback, load_normalized_env, save_model_atomically
 from diagnostics import TrainingDiagnostics
 from macro_ppo import MacroPPO
+from trajectory_policy import TrajectoryPolicy
 from run_records import append_settings, create_run
 
 
@@ -102,12 +103,12 @@ def voxel_count(value: str) -> int:
 
 def add_geometry_options(parser):
     parser.add_argument("--action_mode", choices=("trajectory", "local_step", *CATEGORICAL_MODES),
-                        help="Absolute waypoints (default), relative XYZ, discrete moves, or bounded route choices.")
+                        help="Autoregressive adjacent steps (default), relative XYZ, discrete moves, or bounded route choices.")
     parser.add_argument("--nfz_training", choices=("block", "penalize"),
                         help="Local simulation: reject NFZ routes (default), or terminate with a penalty on entry.")
     parser.add_argument("--cone_length_voxels", type=voxel_count, help="Cone depth in voxels. Default 5.")
     parser.add_argument("--mpc_prediction_horizon", type=voxel_count, help="Predicted waypoints. Default 20.")
-    parser.add_argument("--mpc_execution_steps", type=voxel_count, help="Waypoints before replanning. Default 3.")
+    parser.add_argument("--mpc_execution_steps", type=voxel_count, help="Committed prefix in trajectory mode (replans every voxel), otherwise batch length. Default 3.")
 
 
 def add_bridge_options(parser):
@@ -176,6 +177,29 @@ class EpisodeMetrics(VecEnvWrapper):
         }
 
 
+def validate_trajectory_space(space, worlds, options):
+    if not isinstance(space, spaces.MultiDiscrete) or space.nvec.ndim != 1 or not np.all(space.nvec == 6):
+        raise RuntimeError("Trajectory mode requires one six-direction action per waypoint. Re-export the current project.")
+    horizon = len(space.nvec)
+    if horizon != options.get("mpc_prediction_horizon", horizon):
+        raise RuntimeError("The Godot build did not apply the requested trajectory horizon.")
+    for world in worlds:
+        if (not world or world.get("action_mode") != "trajectory"
+                or world.get("trajectory_encoding") != "adjacent_gru_v1"
+                or world.get("trajectory_waypoints") != horizon):
+            raise RuntimeError("Trajectory mode requires the current Godot project or a fresh export.")
+        committed = world.get("trajectory_execution_waypoints", 0)
+        if not 1 <= committed <= horizon or committed != min(horizon, options.get("mpc_execution_steps", committed)):
+            raise RuntimeError("Godot reported an incompatible number of committed trajectory steps.")
+
+
+def validate_trajectory_checkpoint(model, env):
+    if not isinstance(model.policy, TrajectoryPolicy):
+        raise ValueError("This checkpoint does not use the autoregressive trajectory policy.")
+    if isinstance(env, VecNormalize) and env.norm_obs:
+        raise ValueError("Trajectory decoding needs raw boundary distances and commitment flags. Check the normalization file.")
+
+
 @contextmanager
 def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None):
     process = None
@@ -224,9 +248,8 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
         monitored = VecMonitor(metrics, filename=monitor_path, info_keywords=MONITOR_FIELDS)
         mode = options.get("action_mode")
         requested_weights = {key: options[key] for key in (*PATROL_REWARD_OPTIONS, "patrol_revisit_seconds") if key in options}
-        validate_mode = mode == "local_step" or mode in CATEGORICAL_MODES
         wants_penalties = options.get("nfz_training") == "penalize"
-        settings = metrics.get_run_settings() if validate_mode or wants_penalties or requested_weights else []
+        settings = metrics.get_run_settings()
         if wants_penalties and any(not world or world.get("nfz_training") != "penalize" for world in settings):
             raise RuntimeError("The Godot build did not apply simulated NFZ penalties. Re-export the current project.")
         if requested_weights and any(not world or any(
@@ -234,7 +257,9 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
             for key, value in requested_weights.items()
         ) for world in settings):
             raise RuntimeError("The Godot build did not apply the requested patrol settings. Re-export the current project.")
-        if validate_mode:
+        if mode == "trajectory" or (mode is None and any(world and world.get("action_mode") == "trajectory" for world in settings)):
+            validate_trajectory_space(monitored.action_space, settings, options)
+        elif mode == "local_step" or mode in CATEGORICAL_MODES:
             space = monitored.action_space
             if mode == "local_step":
                 correct_space = isinstance(space, spaces.Box) and space.shape == (3,)
@@ -337,7 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_episode_timesteps", type=int, help="Shared policy steps per episode. Use 0 to disable the cap.")
     parser.add_argument("--mission", choices=("coverage", "patrol"))
     parser.add_argument("--sensor_shape", choices=("auto", "legacy", "box", "cone"))
-    parser.add_argument("--scenario", choices=("standard", "open", "cluttered"))
+    parser.add_argument("--scenario", choices=("standard", "open", "cluttered", "forest"))
     add_heat_options(parser)
     add_geometry_options(parser)
     add_bridge_options(parser)
@@ -367,6 +392,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    if (args.action_mode or "trajectory") == "trajectory":
+        if args.onnx_export_path:
+            parser.error("The feed-forward ONNX exporter cannot represent the autoregressive decoder. Use the zip checkpoint.")
+        if not args.inference and (args.godot_path or args.env_path):
+            args.macro_actions = True
+        if args.device == "cpu":
+            torch.set_num_threads(1)
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA was requested but is unavailable in this Python environment. Check torch and the NVIDIA driver.")
     if args.inference and args.resume_model_path is None:
@@ -419,6 +451,9 @@ def main() -> None:
 
 
 def run(args, env, directory, record, worlds):
+    trajectory = worlds[0].get("action_mode") == "trajectory"
+    if trajectory and args.onnx_export_path:
+        raise ValueError("Autoregressive trajectory checkpoints require Python inference.")
     model_type = MacroPPO if args.macro_actions else PPO
     if args.macro_actions and (len(worlds) != 1 or not all(
         world.get("macro_actions") and world.get("shared_episode") and world.get("max_episode_timesteps", 0) > 0
@@ -437,6 +472,8 @@ def run(args, env, directory, record, worlds):
             args.resume_model_path, env=env, tensorboard_log=str(directory / "tensorboard"), device=args.device,
             **overrides,
         )
+        if trajectory:
+            validate_trajectory_checkpoint(model, env)
         if not args.inference and getattr(model, "uses_macro_actions", False) != args.macro_actions:
             raise ValueError("Resume with the same tick-based or macro trainer used by the checkpoint.")
         if not args.inference:
@@ -454,10 +491,10 @@ def run(args, env, directory, record, worlds):
         rate = preset["learning_rate"]
         schedule = args.linear_lr_schedule if args.linear_lr_schedule is not None else preset["normalize"]
         learning_rate = linear_schedule(rate, floor=0.1 if preset["normalize"] else 0.0) if schedule else rate
-        if preset["normalize"]:
+        if preset["normalize"] and not trajectory:
             env = VecNormalize(env, norm_obs=True, norm_reward=not args.macro_actions, clip_obs=10.0, clip_reward=10.0, gamma=gamma)
         model = model_type(
-            "MultiInputPolicy",
+            TrajectoryPolicy if trajectory else "MultiInputPolicy",
             env,
             ent_coef=preset["ent_coef"],
             learning_rate=learning_rate,
@@ -485,6 +522,7 @@ def run(args, env, directory, record, worlds):
         "starting_model_timesteps": model.num_timesteps,
         "timestep_unit": "completed drone decisions" if args.macro_actions else "drone transitions per sync tick",
         "network": model.policy.net_arch,
+        "policy_class": type(model.policy).__name__,
         "normalize_observations": isinstance(env, VecNormalize) and env.norm_obs,
         "normalize_rewards": isinstance(env, VecNormalize) and env.norm_reward,
     })
@@ -505,7 +543,7 @@ def run(args, env, directory, record, worlds):
         append_settings(record, "Outcome", {"status": "complete", "steps": args.timesteps})
         return
 
-    rollout_keys = list(ACTION_METRICS)
+    rollout_keys = ["coverage_pct", *ACTION_METRICS]
     if any(world.get("mission") == "patrol" for world in worlds):
         rollout_keys.extend(("patrol_heat_score", "patrol_heat_pct", "patrol_mean_heat_pct", "patrol_mean_cold_pct",
                              "patrol_team_heat_gain", "patrol_drone_heat_gain", "patrol_revisit_events", "patrol_revisited_pct"))

@@ -1,17 +1,21 @@
 
 extends Node3D
 
-@export var flight_speed: float = 100.0
-@export var arrival_threshold: float = 0.5
+signal navigation_cancelled(blocked: bool)
+
+@export_range(0.001, 1000.0, 0.001, "or_greater") var flight_speed: float = 100.0
 @export var rl_mode: bool = true
 
-@onready var grid_manager = get_node_or_null("/root/Swarm Test/GridManager")
+@export var grid_manager: GridManager
 
 var drone: Node3D
 
 var current_path: Array[Vector3] = []
 var current_target_pos: Vector3 = Vector3.ZERO
 
+# Keep the original edge for corner checks even after crossing a cell boundary.
+var _edge_start: Vector3i
+var _allow_nfz := false
 var has_target: bool = false
 var actions_taken: int = 0
 
@@ -26,6 +30,10 @@ var airframe_scale := Vector3.ONE
 
 func _ready() -> void:
 	drone = get_parent() as Node3D
+	var ancestor := get_parent()
+	while grid_manager == null and ancestor != null:
+		grid_manager = ancestor.get_node_or_null("GridManager") as GridManager
+		ancestor = ancestor.get_parent()
 
 	if is_instance_valid(drone):
 		last_position = drone.global_position
@@ -63,62 +71,37 @@ func set_trajectory_batch(
 	if not is_instance_valid(drone) or not is_instance_valid(grid_manager):
 		return false
 
-	cancel_current_target()
 	last_plan_rejected = false
 
 	var new_path: Array[Vector3] = []
 	var cursor: Vector3i = grid_manager.world_to_grid(drone.global_position)
 
 	var count: int = mini(execute_count, targets.size())
+	if count <= 0:
+		last_plan_rejected = true
+		return false
 
 	for i in range(count):
 		var target: Vector3i = targets[i]
 
-		if not grid_manager.is_within_bounds(target):
-			last_plan_rejected = true
-			return false
-
-		if not grid_manager.is_cell_strictly_free(target):
-			last_plan_rejected = true
-			return false
-
-		var route: Array[Vector3] = grid_manager.find_path(cursor, target)
-
+		var route := grid_manager.find_path(cursor, target)
 		if route.is_empty():
 			last_plan_rejected = true
 			return false
 
-		var previous_cell: Vector3i = cursor
-
-		for point_index in range(route.size()):
-			var point: Vector3 = route[point_index]
-			var point_cell: Vector3i = grid_manager.world_to_grid(point)
-
-			# find_path() can return a direct target even when A* fails.
-			# Validate every segment instead of trusting a non-empty result.
-			if not grid_manager.is_cell_strictly_free(point_cell):
-				last_plan_rejected = true
-				return false
-
-			if not grid_manager.is_straight_path_safe(previous_cell, point_cell):
-				last_plan_rejected = true
-				return false
-
-			# The first point of each route is its starting cell.
-			if point_index > 0:
-				new_path.append(point)
-
-			previous_cell = point_cell
-
+		# A* includes the starting center. Consecutive duplicates add no movement.
+		for point_index in range(1, route.size()):
+			new_path.append(route[point_index])
 		cursor = target
 
-	current_path = new_path
-	actions_taken += 1
-
-	if current_path.is_empty():
-		has_target = false
+	# Publish a replacement only after every requested leg has succeeded.
+	if new_path.is_empty():
+		cancel_current_target()
 		return true
-
+	current_path = new_path
+	_edge_start = grid_manager.world_to_grid(drone.global_position)
+	_allow_nfz = false
+	actions_taken += 1
 	has_target = true
 	current_target_pos = current_path[0]
 
@@ -131,12 +114,17 @@ func perform_action(target_coord: Vector3i) -> void:
 	set_trajectory_batch(targets, 1)
 
 func start_direct_segment(target: Vector3i, allow_nfz: bool = false) -> bool:
+	if not is_instance_valid(drone) or not is_instance_valid(grid_manager):
+		last_plan_rejected = true
+		return false
 	var cursor: Vector3i = grid_manager.world_to_grid(drone.global_position)
 	var route: Array[Vector3i] = grid_manager.trace_direct_cells(cursor, target, allow_nfz)
 	if route.size() < 2:
 		last_plan_rejected = true
 		return false
 
+	_edge_start = cursor
+	_allow_nfz = allow_nfz
 	current_path.clear()
 	for index in range(1, route.size()):
 		current_path.append(grid_manager.grid_to_world(route[index]))
@@ -156,19 +144,28 @@ func _fly_along_path(delta: float) -> void:
 		_finish_batch()
 		return
 
-	var target: Vector3 = current_path[0]
+	var target := current_path[0]
+	var destination := grid_manager.world_to_grid(target)
+	if not grid_manager.is_straight_path_safe(_edge_start, destination, _allow_nfz):
+		cancel_current_target(true)
+		return
+
 	var direction := target - drone.global_position
 	if not direction.is_zero_approx():
 		set_sensor_heading(direction)
-		drone.global_position = drone.global_position.move_toward(target, flight_speed * delta)
+	# move_toward clamps to the center on the final tick. A fixed world-space
+	# tolerance could finish on the wrong side of a voxel face.
+	drone.global_position = drone.global_position.move_toward(target, maxf(0.0, flight_speed * delta))
+	if drone.global_position != target:
+		return
 
-	if drone.global_position.distance_squared_to(target) <= arrival_threshold * arrival_threshold:
-		current_path.pop_front()
+	_edge_start = destination
+	current_path.pop_front()
+	if current_path.is_empty():
+		_finish_batch()
+	else:
+		current_target_pos = current_path[0]
 
-		if current_path.is_empty():
-			_finish_batch()
-		else:
-			current_target_pos = current_path[0]
 
 func _finish_batch() -> void:
 	current_path.clear()
@@ -176,12 +173,15 @@ func _finish_batch() -> void:
 	current_target_pos = drone.global_position
 
 
-func cancel_current_target() -> void:
+func cancel_current_target(blocked: bool = false) -> void:
 	current_path.clear()
 	has_target = false
-
+	velocity = Vector3.ZERO
 	if is_instance_valid(drone):
 		current_target_pos = drone.global_position
+		last_position = drone.global_position
+	# A controller can still have outstanding commitments between movements.
+	navigation_cancelled.emit(blocked)
 
 
 func set_sensor_heading(direction: Vector3) -> void:
@@ -196,16 +196,9 @@ func set_sensor_heading(direction: Vector3) -> void:
 
 func reset_rl_stats() -> void:
 	set_sensor_heading(Vector3.FORWARD)
-	current_path.clear()
-
-	has_target = false
+	cancel_current_target()
 	actions_taken = 0
-	velocity = Vector3.ZERO
 	last_plan_rejected = false
-
-	if is_instance_valid(drone):
-		last_position = drone.global_position
-		current_target_pos = drone.global_position
 
 
 func get_observation() -> Dictionary:

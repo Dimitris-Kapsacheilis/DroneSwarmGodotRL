@@ -136,11 +136,12 @@ func advance(seconds: float, decay_seconds: float, traversable_count: int) -> vo
 	elapsed = until
 	total_heat = _heat_seconds / decay_seconds
 	update_percentage(traversable_count)
-	score_integral += integral / (decay_seconds * traversable_count)
-	warm_fraction_integral += warm_seconds / traversable_count
+	if traversable_count > 0:
+		score_integral += integral / (decay_seconds * traversable_count)
+		warm_fraction_integral += warm_seconds / traversable_count
 
 func update_percentage(traversable_count: int) -> void:
-	heat_percent = 100.0 * total_heat / traversable_count
+	heat_percent = 100.0 * total_heat / traversable_count if traversable_count > 0 else 0.0
 
 func reset() -> void:
 	cells.clear()

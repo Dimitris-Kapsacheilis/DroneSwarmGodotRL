@@ -24,6 +24,10 @@ const PatrolHeat = preload("res://scripts/missions/patrol_heat.gd")
 const PATROL_TRAIL_SHADER = preload("res://scripts/missions/patrol_trail.gdshader")
 const HEAT_TRAIL_ID := -1
 const FRONTIER_STEP := 4
+const FACE_OFFSETS: Array[Vector3i] = [
+	Vector3i.RIGHT, Vector3i.LEFT, Vector3i.UP, Vector3i.DOWN, Vector3i.BACK, Vector3i.FORWARD,
+]
+var _coverage_frontiers: Dictionary = {}
 var patrol_heat := PatrolHeat.new()
 var _heat_elapsed := 0.0
 var _heat_sample_elapsed := 0.0
@@ -74,7 +78,7 @@ var nfz_cells: Dictionary = {}
 
 # Per-drone tracking.
 var drone_visited: Dictionary = {}
-var drone_last_center: Dictionary = {}
+var _last_coverage_scan: Dictionary = {}
 var drone_colors: Dictionary = {}
 var drone_multimeshes: Dictionary = {}
 var drone_visibility: Dictionary = {}
@@ -116,7 +120,12 @@ func _physics_process(delta: float) -> void:
 		if not _first_heat_sample and _heat_sample_elapsed + 0.000001 < heat_sample_seconds:
 			return
 		flush_patrol_time()
-		_heat_sample_elapsed = 0.0
+		# Preserve fractional ticks, including when a sample period is
+		# not an integer multiple of the physics step.
+		if _first_heat_sample:
+			_heat_sample_elapsed = 0.0
+		else:
+			_heat_sample_elapsed = fmod(maxf(0.0, _heat_sample_elapsed - heat_sample_seconds), heat_sample_seconds)
 		_first_heat_sample = false
 
 	if sensor_sampling_enabled:
@@ -214,7 +223,6 @@ func _ensure_drone_registered(
 		return
 
 	drone_visited[d_id] = {}
-	drone_last_center[d_id] = Vector3i(-9999, -9999, -9999)
 	drone_colors[d_id] = d_color
 	drone_visibility[d_id] = true
 	drone_mesh_dirty[d_id] = false
@@ -378,28 +386,32 @@ func _mark_drone_visited_around(
 
 	var center_coord := world_to_grid(world_pos)
 
-	if not is_patrol() and drone_last_center.get(
-		d_id,
-		Vector3i(-9999, -9999, -9999)
-	) == center_coord:
-		return
+	# A sensor can reach additional centers before leaving its current cell.
+	# Count a visit only once per occupied cell, even when rescanning.
+	var patrol := is_patrol()
+	var new_center := true
+	if not patrol:
+		var scan := [world_pos, shape, sensor_radius]
+		if _last_coverage_scan.has(d_id):
+			var previous: Array = _last_coverage_scan[d_id]
+			if previous == scan:
+				return
+			new_center = world_to_grid(previous[0]) != center_coord
+		_last_coverage_scan[d_id] = scan
 
-	drone_last_center[d_id] = center_coord
-
-	var radius_in_cells := int(ceil(sensor_radius / cell_size))
+	# Clip the iteration bounds before scanning. Even a very small grid
+	# can have a sensor spanning thousands of cells at fine resolutions.
+	var extent := Vector3i.ONE * ceili(sensor_radius / cell_size)
+	var first := (center_coord - extent).max(Vector3i.ZERO)
+	var last := (center_coord + extent).min(grid_size - Vector3i.ONE)
+	var range_limit := sensor_radius * (sqrt(3.0) if shape == "box" else 1.0)
 	var changed := false
-
 	var drone_cells: Dictionary = drone_visited[d_id]
 
-	for dx in range(-radius_in_cells, radius_in_cells + 1):
-		for dy in range(-radius_in_cells, radius_in_cells + 1):
-			for dz in range(-radius_in_cells, radius_in_cells + 1):
-
-				var coord := center_coord + Vector3i(dx, dy, dz)
-
-				if not is_within_bounds(coord):
-					continue
-
+	for x in range(first.x, last.x + 1):
+		for y in range(first.y, last.y + 1):
+			for z in range(first.z, last.z + 1):
+				var coord := Vector3i(x, y, z)
 				var cell_world := grid_to_world(coord)
 
 				var offset := cell_world - world_pos
@@ -410,19 +422,17 @@ func _mark_drone_visited_around(
 				elif distance > sensor_radius:
 					continue
 
-				if not is_cell_strictly_free(coord):
+				if not is_cell_strictly_free(coord) or not sensor_line_of_sight(world_pos, coord):
 					continue
 
-				visited_cells[coord] = true
-				if is_patrol():
-					var range_limit := sensor_radius * (sqrt(3.0) if shape == "box" else 1.0)
+				_mark_visited(coord)
+				if patrol:
 					var strength := clampf(1.0 - distance / maxf(range_limit, 0.001), 0.05, 1.0)
 					_deposit_sensor_heat(d_id, coord, strength)
 
-				if not is_patrol():
+				elif new_center or not drone_cells.has(coord):
 					drone_cells[coord] = int(drone_cells.get(coord, 0)) + 1
-
-				changed = true
+					changed = true
 
 	if changed:
 		drone_mesh_dirty[d_id] = true
@@ -454,9 +464,9 @@ func _scan_cone(d_id: int, origin: Vector3, heading: Vector3) -> void:
 					continue
 				var radius := maxf(cell_size * 0.5, forward_distance * spread)
 				var lateral_squared := maxf(0.0, offset.length_squared() - forward_distance * forward_distance)
-				if lateral_squared > radius * radius or not is_cell_strictly_free(cell):
+				if lateral_squared > radius * radius or not is_cell_strictly_free(cell) or not sensor_line_of_sight(origin, cell):
 					continue
-				visited_cells[cell] = true
+				_mark_visited(cell)
 				if patrol:
 					var depth_heat := lerpf(1.0, 0.22, forward_distance / depth)
 					var edge_heat := lerpf(1.0, 0.65, sqrt(lateral_squared) / radius)
@@ -464,6 +474,49 @@ func _scan_cone(d_id: int, origin: Vector3, heading: Vector3) -> void:
 				else:
 					drone_cells[cell] = int(drone_cells.get(cell, 0)) + 1
 					drone_mesh_dirty[d_id] = true
+
+
+## Trace the sensor ray through occupied voxels. No-fly zones are virtual
+## boundaries and do not occlude light. Check all cells touched at edge ties.
+func sensor_line_of_sight(origin: Vector3, target: Vector3i) -> bool:
+	var cell := world_to_grid(origin)
+	if not is_within_bounds(cell) or not is_within_bounds(target):
+		return false
+	if obstacle_cells.has(cell) or blocked_cells.has(cell):
+		return false
+	var direction := grid_to_world(target) - origin
+	var step := Vector3i.ZERO
+	var next_t := Vector3(INF, INF, INF)
+	var delta_t := Vector3(INF, INF, INF)
+	for axis in range(3):
+		if absf(direction[axis]) < 0.000001:
+			continue
+		step[axis] = 1 if direction[axis] > 0.0 else -1
+		var boundary := (float(cell[axis]) + (1.0 if step[axis] > 0 else 0.0)) * cell_size
+		next_t[axis] = (boundary - origin[axis]) / direction[axis]
+		delta_t[axis] = cell_size / absf(direction[axis])
+	while cell != target:
+		var crossing := minf(next_t.x, minf(next_t.y, next_t.z))
+		if is_inf(crossing) or crossing > 1.00001:
+			return false
+		var axes := 0
+		for axis in range(3):
+			if absf(next_t[axis] - crossing) < 0.00001:
+				axes |= 1 << axis
+		for subset in range(1, 8):
+			if (subset & axes) != subset:
+				continue
+			var touched := cell
+			for axis in range(3):
+				if subset & (1 << axis):
+					touched[axis] += step[axis]
+			if obstacle_cells.has(touched) or blocked_cells.has(touched):
+				return false
+		for axis in range(3):
+			if axes & (1 << axis):
+				cell[axis] += step[axis]
+				next_t[axis] += delta_t[axis]
+	return true
 
 
 func _deposit_sensor_heat(drone_id: int, cell: Vector3i, strength: float) -> void:
@@ -510,15 +563,11 @@ func clear_sensor_history() -> void:
 		drone_multimeshes[HEAT_TRAIL_ID].visible = is_patrol() and drone_visibility.get(HEAT_TRAIL_ID, true)
 		drone_multimeshes[HEAT_TRAIL_ID].multimesh.instance_count = 0
 	visited_cells.clear()
+	_coverage_frontiers.clear()
+	_last_coverage_scan.clear()
 
 	for d_id in drone_visited.keys():
 		drone_visited[d_id].clear()
-
-		drone_last_center[d_id] = Vector3i(
-			-9999,
-			-9999,
-			-9999
-		)
 
 		drone_mesh_dirty[d_id] = true
 
@@ -541,10 +590,8 @@ func _update_total_traversable_count() -> void:
 		if not obstacle_cells.has(coord) and not blocked_cells.has(coord):
 			blocked_count += 1
 
-	total_traversable_cells = maxi(
-		1,
-		_total_grid_volume - blocked_count
-	)
+	total_traversable_cells = maxi(0, _total_grid_volume - blocked_count)
+	_last_coverage_scan.clear()
 	_frontier_frame = -1
 	if is_patrol():
 		patrol_heat.update_percentage(total_traversable_cells)
@@ -569,6 +616,7 @@ func unregister_blocked_cell(coord: Vector3i) -> void:
 		return
 	flush_patrol_time()
 	blocked_cells.erase(coord)
+	_restore_frontier(coord)
 	_update_total_traversable_count()
 
 
@@ -591,53 +639,12 @@ func register_obstacle(target) -> void:
 	if target is Node3D:
 		key = target.get_instance_id()
 
-		var pos: Vector3 = target.global_position
-
-		if _has_property(target, "radius"):
-			cells = _get_sphere_obstacle_cells(
-				pos,
-				float(target.get("radius"))
-			)
-
-		elif _has_property(target, "size"):
-			var size_value = target.get("size")
-
-			if size_value is Vector3:
-				cells = _get_box_obstacle_cells(
-					pos,
-					size_value
-				)
-			else:
-				cells = _get_single_obstacle_cell(
-					world_to_grid(pos)
-				)
-
-		elif target.has_node("CollisionShape3D"):
-			var col_shape := target.get_node(
-				"CollisionShape3D"
-			) as CollisionShape3D
-
-			if is_instance_valid(col_shape) and col_shape.shape is BoxShape3D:
-				cells = _get_box_obstacle_cells(
-					pos,
-					col_shape.shape.size
-				)
-
-			elif is_instance_valid(col_shape) and col_shape.shape is SphereShape3D:
-				cells = _get_sphere_obstacle_cells(
-					pos,
-					col_shape.shape.radius
-				)
-
-			else:
-				cells = _get_single_obstacle_cell(
-					world_to_grid(pos)
-				)
-
-		else:
-			cells = _get_single_obstacle_cell(
-				world_to_grid(pos)
-			)
+		cells = _obstacle_footprint(target)
+		# Registration follows the lifetime of the node, including removals
+		# outside the obstacle spawner. Re-registration must stay idempotent.
+		var cleanup := _unregister_node.bind(key)
+		if not target.tree_exiting.is_connected(cleanup):
+			target.tree_exiting.connect(cleanup, CONNECT_ONE_SHOT)
 
 	elif target is Vector3:
 		cells = _get_single_obstacle_cell(
@@ -669,29 +676,57 @@ func register_obstacle(target) -> void:
 	_update_total_traversable_count()
 
 
-func unregister_obstacle(target) -> void:
-	if target == null:
+func _unregister_node(key: int) -> void:
+	if not obstacle_registry.has(key):
 		return
+	flush_patrol_time()
+	_remove_obstacle_cells(obstacle_registry[key])
+	obstacle_registry.erase(key)
+	_update_total_traversable_count()
 
-	var cells_to_remove: Array = []
 
-	if target is Node3D:
-		var key: int = target.get_instance_id()
-		if not obstacle_registry.has(key):
-			return
-		cells_to_remove = obstacle_registry[key]
-		obstacle_registry.erase(key)
+func unregister_obstacle(target) -> void:
+	if target is Array:
+		for item in target:
+			unregister_obstacle(item)
+	elif target is Node3D:
+		_unregister_node(target.get_instance_id())
 	elif target is Vector3 or target is Vector3i:
 		var coord: Vector3i = world_to_grid(target) if target is Vector3 else target
-		if not _manual_obstacle_cells.erase(coord):
-			return
-		cells_to_remove = [coord]
-	else:
-		return
+		if _manual_obstacle_cells.erase(coord):
+			flush_patrol_time()
+			_remove_obstacle_cells([coord])
+			_update_total_traversable_count()
 
-	flush_patrol_time()
-	_remove_obstacle_cells(cells_to_remove)
-	_update_total_traversable_count()
+
+func _obstacle_footprint(body: Node3D) -> Dictionary:
+	var cells := {}
+	var has_shape := false
+	for child in body.get_children():
+		var collider := child as CollisionShape3D
+		if collider == null or collider.shape == null:
+			continue
+		has_shape = true
+		if collider.disabled:
+			continue
+		var shape := collider.shape
+		if shape is BoxShape3D:
+			# Include the child's offset and scale. For a rotated box use
+			# its conservative world-aligned bounds.
+			var bounds := collider.global_transform * AABB(-shape.size * 0.5, shape.size)
+			cells.merge(_get_box_obstacle_cells(bounds.get_center(), bounds.size))
+		elif shape is SphereShape3D:
+			var scale_factor := collider.global_basis.get_scale().abs()
+			cells.merge(_get_sphere_obstacle_cells(collider.global_position, shape.radius * scale_factor[scale_factor.max_axis_index()]))
+		else:
+			cells.merge(_get_single_obstacle_cell(world_to_grid(collider.global_position)))
+	if has_shape:
+		return cells
+	if "radius" in body:
+		return _get_sphere_obstacle_cells(body.global_position, float(body.get("radius")))
+	if "size" in body and body.get("size") is Vector3:
+		return _get_box_obstacle_cells(body.global_position, body.get("size"))
+	return _get_single_obstacle_cell(world_to_grid(body.global_position))
 
 
 func _get_single_obstacle_cell(
@@ -705,56 +740,31 @@ func _get_single_obstacle_cell(
 	return result
 
 
-func _get_sphere_obstacle_cells(
-	world_pos: Vector3,
-	radius: float
-) -> Dictionary:
-	var result: Dictionary = {}
-
-	var center := world_to_grid(world_pos)
-	var r_cells := int(ceil(maxf(radius, 0.0) / cell_size))
-
-	for dx in range(-r_cells, r_cells + 1):
-		for dy in range(-r_cells, r_cells + 1):
-			for dz in range(-r_cells, r_cells + 1):
-
-				var coord := center + Vector3i(dx, dy, dz)
-
-				if not is_within_bounds(coord):
-					continue
-
-				var cell_pos := grid_to_world(coord)
-
-				if (
-					world_pos.distance_squared_to(cell_pos)
-					<= radius * radius
-				):
-					result[coord] = true
-
-	return result
+func _get_sphere_obstacle_cells(world_pos: Vector3, radius: float) -> Dictionary:
+	if radius <= 0.0:
+		return _get_single_obstacle_cell(world_to_grid(world_pos))
+	var cells := _get_box_obstacle_cells(world_pos, Vector3.ONE * (2.0 * radius))
+	var half_cell := Vector3.ONE * (cell_size * 0.5)
+	for coord in cells.keys():
+		var center := grid_to_world(coord)
+		var closest := world_pos.clamp(center - half_cell, center + half_cell)
+		if world_pos.distance_squared_to(closest) >= radius * radius:
+			cells.erase(coord)
+	return cells
 
 
-func _get_box_obstacle_cells(
-	world_pos: Vector3,
-	box_size: Vector3
-) -> Dictionary:
-	var result: Dictionary = {}
-
-	var half := box_size * 0.5
-
-	var min_coord := world_to_grid(world_pos - half)
-	var max_coord := world_to_grid(world_pos + half)
-
-	for x in range(min_coord.x, max_coord.x + 1):
-		for y in range(min_coord.y, max_coord.y + 1):
-			for z in range(min_coord.z, max_coord.z + 1):
-
-				var coord := Vector3i(x, y, z)
-
-				if is_within_bounds(coord):
-					result[coord] = true
-
-	return result
+func _get_box_obstacle_cells(world_pos: Vector3, box_size: Vector3) -> Dictionary:
+	var cells := {}
+	var half := box_size.abs() * 0.5
+	# Positive-volume overlap only. A face on the far edge of a cell
+	# does not occupy the entire next layer of voxels.
+	var first := world_to_grid(world_pos - half).max(Vector3i.ZERO)
+	var end := Vector3i(((world_pos + half) / cell_size).ceil()).min(grid_size)
+	for x in range(first.x, end.x):
+		for y in range(first.y, end.y):
+			for z in range(first.z, end.z):
+				cells[Vector3i(x, y, z)] = true
+	return cells
 
 
 func _apply_obstacle_cells(cells: Dictionary) -> void:
@@ -766,7 +776,12 @@ func _apply_obstacle_cells(cells: Dictionary) -> void:
 
 
 func _erase_sensor_cell(coord: Vector3i) -> void:
-	visited_cells.erase(coord)
+	_coverage_frontiers.erase(coord)
+	if visited_cells.erase(coord) and not is_patrol():
+		for offset in FACE_OFFSETS:
+			var neighbor := coord + offset
+			if _coverage_frontiers.has(neighbor) and not _has_visited_neighbor(neighbor):
+				_coverage_frontiers.erase(neighbor)
 	var was_warm := patrol_heat.cells.has(coord)
 	patrol_heat.forget_cell(coord, heat_decay_seconds)
 	if was_warm:
@@ -781,6 +796,7 @@ func _remove_obstacle_cells(cells: Array) -> void:
 		var owners: int = obstacle_cells.get(coord, 0)
 		if owners <= 1:
 			obstacle_cells.erase(coord)
+			_restore_frontier(coord)
 		else:
 			obstacle_cells[coord] = owners - 1
 
@@ -806,30 +822,31 @@ func trace_direct_cells(from_coord: Vector3i, to_coord: Vector3i, allow_nfz: boo
 	var offset := to_coord - from_coord
 	var steps := maxi(abs(offset.x), maxi(abs(offset.y), abs(offset.z)))
 	var route: Array[Vector3i] = [from_coord]
-	var previous := from_coord
-	for step in range(1, steps + 1):
-		var next := from_coord + Vector3i((Vector3(offset) * (float(step) / steps)).round())
-		if not is_cell_strictly_free(next, allow_nfz) or not _is_diagonal_step_safe(previous, next, allow_nfz):
+	for step in range(1, steps):
+		# Interpolate absolute grid coordinates so ties pick the same voxel
+		# when tracing a segment in the opposite direction.
+		var weighted := from_coord * (steps - step) + to_coord * step
+		var next := Vector3i(
+			roundi(weighted.x / float(steps)),
+			roundi(weighted.y / float(steps)),
+			roundi(weighted.z / float(steps))
+		)
+		if not is_cell_strictly_free(next, allow_nfz) or not _is_diagonal_step_safe(route.back(), next, allow_nfz):
 			return []
 		route.append(next)
-		previous = next
+	if steps > 0:
+		if not _is_diagonal_step_safe(route.back(), to_coord, allow_nfz):
+			return []
+		route.append(to_coord)
 	return route
+
 
 func is_straight_path_safe(
 	from_coord: Vector3i,
 	to_coord: Vector3i,
 	allow_nfz: bool = false
 ) -> bool:
-	if not is_within_bounds(from_coord):
-		return false
-
-	if not is_within_bounds(to_coord):
-		return false
-
-	return not is_straight_path_hazardous(
-		from_coord,
-		to_coord, allow_nfz
-	)
+	return not trace_direct_cells(from_coord, to_coord, allow_nfz).is_empty()
 
 
 func is_straight_path_hazardous(
@@ -837,92 +854,62 @@ func is_straight_path_hazardous(
 	to_coord: Vector3i,
 	allow_nfz: bool = false
 ) -> bool:
-	var steps := maxi(
-		abs(to_coord.x - from_coord.x),
-		maxi(
-			abs(to_coord.y - from_coord.y),
-			abs(to_coord.z - from_coord.z)
-		)
-	)
-
-	if steps == 0:
-		return not is_cell_strictly_free(from_coord, allow_nfz)
-
-	for s in range(steps + 1):
-		var t := float(s) / float(steps)
-
-		var check_coord := Vector3i(
-			roundi(lerpf(float(from_coord.x), float(to_coord.x), t)),
-			roundi(lerpf(float(from_coord.y), float(to_coord.y), t)),
-			roundi(lerpf(float(from_coord.z), float(to_coord.z), t))
-		)
-
-		if not is_cell_strictly_free(check_coord, allow_nfz):
-			return true
-
-	return false
+	return not is_straight_path_safe(from_coord, to_coord, allow_nfz)
 
 
 func get_adjacent_octree_center(
 	current_coord: Vector3i,
 	direction_idx: int
 ) -> Vector3i:
-	const DIRS: Array[Vector3i] = [
-		Vector3i(1, 0, 0),
-		Vector3i(-1, 0, 0),
-		Vector3i(0, 1, 0),
-		Vector3i(0, -1, 0),
-		Vector3i(0, 0, 1),
-		Vector3i(0, 0, -1),
-		Vector3i(0, 0, 0)
-	]
-
-	if direction_idx < 0 or direction_idx >= DIRS.size():
+	if direction_idx < 0 or direction_idx >= FACE_OFFSETS.size():
 		return current_coord
-
-	if direction_idx == 6:
-		return current_coord
-
-	return current_coord + DIRS[direction_idx] * octree_step_size
+	return current_coord + FACE_OFFSETS[direction_idx] * octree_step_size
 
 
 # ============================================================
 # FRONTIER DETECTION
 # ============================================================
 
+func _mark_visited(coord: Vector3i) -> void:
+	if visited_cells.has(coord):
+		return
+	visited_cells[coord] = true
+	if is_patrol():
+		return
+	# Maintain the exact coverage boundary as cells are discovered. A
+	# strided scan can miss a whole pocket of unexplored cells.
+	_coverage_frontiers.erase(coord)
+	for offset in FACE_OFFSETS:
+		var neighbor := coord + offset
+		if not visited_cells.has(neighbor) and is_cell_strictly_free(neighbor):
+			_coverage_frontiers[neighbor] = grid_to_world(neighbor)
+
+
+func _restore_frontier(coord: Vector3i) -> void:
+	if not is_patrol() and is_cell_strictly_free(coord) and _has_visited_neighbor(coord):
+		_coverage_frontiers[coord] = grid_to_world(coord)
+
+
 func get_frontier_centroids(
 	max_count: int,
 	observer_position: Vector3 = Vector3.ZERO
 ) -> Array[Vector3]:
 	var frontiers: Array[Vector3] = []
-
-	if (visited_cells.is_empty() and not is_patrol()) or max_count <= 0:
+	if max_count <= 0:
 		return frontiers
 
-	if is_patrol():
-		var distances: Array[float] = []
-		for world_pos in _get_patrol_frontier_candidates():
-			var distance := world_pos.distance_squared_to(observer_position)
-			var index := distances.bsearch(distance, false)
-			if index >= max_count:
-				continue
-			distances.insert(index, distance)
-			frontiers.insert(index, world_pos)
-			if frontiers.size() > max_count:
-				distances.pop_back()
-				frontiers.pop_back()
-		return frontiers
-
-	for x in range(0, grid_size.x, FRONTIER_STEP):
-		for y in range(0, grid_size.y, FRONTIER_STEP):
-			for z in range(0, grid_size.z, FRONTIER_STEP):
-				var coord := Vector3i(x, y, z)
-				if visited_cells.has(coord) or not is_cell_strictly_free(coord):
-					continue
-				if _has_visited_neighbor(coord):
-					frontiers.append(grid_to_world(coord))
-					if frontiers.size() >= max_count:
-						return frontiers
+	var distances: Array[float] = []
+	var candidates: Array = _get_patrol_frontier_candidates() if is_patrol() else _coverage_frontiers.values()
+	for world_pos: Vector3 in candidates:
+		var distance := world_pos.distance_squared_to(observer_position)
+		if frontiers.size() == max_count and distance >= distances[-1]:
+			continue
+		var index := distances.bsearch(distance, false)
+		distances.insert(index, distance)
+		frontiers.insert(index, world_pos)
+		if frontiers.size() > max_count:
+			distances.pop_back()
+			frontiers.pop_back()
 	return frontiers
 
 
@@ -942,16 +929,7 @@ func _get_patrol_frontier_candidates() -> Array[Vector3]:
 
 
 func _has_visited_neighbor(coord: Vector3i) -> bool:
-	const NEIGHBORS: Array[Vector3i] = [
-		Vector3i(1, 0, 0),
-		Vector3i(-1, 0, 0),
-		Vector3i(0, 1, 0),
-		Vector3i(0, -1, 0),
-		Vector3i(0, 0, 1),
-		Vector3i(0, 0, -1)
-	]
-
-	for neighbor in NEIGHBORS:
+	for neighbor in FACE_OFFSETS:
 		if visited_cells.has(coord + neighbor):
 			return true
 
@@ -961,6 +939,24 @@ func _has_visited_neighbor(coord: Vector3i) -> bool:
 # ============================================================
 # PATHFINDING (3D A*)
 # ============================================================
+
+# Keep the cheapest candidate at the end for O(1) removal. An improved
+# route supersedes the older entry without searching the queue for it.
+class PathCandidate:
+	var cell: Vector3i
+	var cost: float
+	var estimate: float
+
+	func _init(coord: Vector3i, distance: float, remaining: float) -> void:
+		cell = coord
+		cost = distance
+		estimate = distance + remaining
+
+	static func more_expensive(a: PathCandidate, b: PathCandidate) -> bool:
+		if a.estimate == b.estimate:
+			return a.cost < b.cost
+		return a.estimate > b.estimate
+
 
 func find_path(
 	start_input,
@@ -983,38 +979,12 @@ func find_path(
 	else:
 		return []
 
-	var path: Array[Vector3] = []
+	if not is_cell_strictly_free(start_coord) or not is_cell_strictly_free(target_coord):
+		return []
 
-	if not is_within_bounds(start_coord):
-		return path
-
-	if not is_within_bounds(target_coord):
-		return path
-
-	if not is_cell_strictly_free(start_coord):
-		return path
-
-	if not is_cell_strictly_free(target_coord):
-		target_coord = _find_nearest_free_neighbor(target_coord)
-
-		if target_coord == Vector3i(-1, -1, -1):
-			return path
-
-	if start_coord == target_coord:
-		path.append(grid_to_world(target_coord))
-		return path
-
-	var open_set: Array[Vector3i] = [start_coord]
-
+	var open_set: Array[PathCandidate] = [PathCandidate.new(start_coord, 0.0, _heuristic(start_coord, target_coord))]
 	var came_from: Dictionary = {}
-
-	var g_score: Dictionary = {
-		start_coord: 0.0
-	}
-
-	var f_score: Dictionary = {
-		start_coord: _heuristic(start_coord, target_coord)
-	}
+	var g_score: Dictionary = {start_coord: 0.0}
 
 	const NEIGHBORS: Array[Vector3i] = [
 		Vector3i(1, 0, 0),
@@ -1040,67 +1010,28 @@ func find_path(
 		Vector3i(0, -1, -1)
 	]
 
-	var max_iterations := 2500
-	var iterations := 0
-
-	while not open_set.is_empty() and iterations < max_iterations:
-		iterations += 1
-
-		var current: Vector3i = open_set[0]
-		var lowest_f: float = float(f_score.get(current, INF))
-		var current_idx := 0
-
-		for i in range(1, open_set.size()):
-			var node: Vector3i = open_set[i]
-			var f: float = float(f_score.get(node, INF))
-
-			if f < lowest_f:
-				lowest_f = f
-				current = node
-				current_idx = i
-
+	while not open_set.is_empty():
+		var entry: PathCandidate = open_set.pop_back()
+		var current := entry.cell
+		if entry.cost > g_score[current]:
+			continue
 		if current == target_coord:
 			return _reconstruct_path(came_from, current)
 
-		open_set.remove_at(current_idx)
-
 		for offset in NEIGHBORS:
 			var neighbor := current + offset
-
-			if not is_cell_strictly_free(neighbor):
+			var distance := entry.cost + sqrt(float(offset.length_squared()))
+			if distance >= float(g_score.get(neighbor, INF)):
 				continue
-
-			# Prevent diagonal corner cutting.
-			if not _is_diagonal_step_safe(current, neighbor):
+			if not is_cell_strictly_free(neighbor) or not _is_diagonal_step_safe(current, neighbor):
 				continue
+			came_from[neighbor] = current
+			g_score[neighbor] = distance
+			var candidate := PathCandidate.new(neighbor, distance, _heuristic(neighbor, target_coord))
+			var index := open_set.bsearch_custom(candidate, PathCandidate.more_expensive)
+			open_set.insert(index, candidate)
 
-			var move_cost := sqrt(
-				float(
-					offset.x * offset.x
-					+ offset.y * offset.y
-					+ offset.z * offset.z
-				)
-			)
-
-			var tentative_g := (
-				float(g_score.get(current, INF))
-				+ move_cost
-			)
-
-			if tentative_g < float(g_score.get(neighbor, INF)):
-				came_from[neighbor] = current
-				g_score[neighbor] = tentative_g
-
-				f_score[neighbor] = (
-					tentative_g
-					+ _heuristic(neighbor, target_coord)
-				)
-
-				if not open_set.has(neighbor):
-					open_set.append(neighbor)
-
-	# No path found: return empty, never an unsafe target-only path.
-	return path
+	return []
 
 
 func _is_diagonal_step_safe(
@@ -1108,83 +1039,31 @@ func _is_diagonal_step_safe(
 	to_coord: Vector3i,
 	allow_nfz: bool = false
 ) -> bool:
-	var difference := to_coord - from_coord
-
-	var changed_axes := 0
-
-	if difference.x != 0:
-		changed_axes += 1
-
-	if difference.y != 0:
-		changed_axes += 1
-
-	if difference.z != 0:
-		changed_axes += 1
-
-	if changed_axes <= 1:
+	# All intermediate face and edge neighbors of an adjacent diagonal
+	# must be free, including the ones seen only from the destination.
+	var delta := to_coord - from_coord
+	var axes := delta.length_squared()
+	if axes <= 1:
 		return true
-
-	# Check intermediate cells for diagonal movement.
-	if difference.x != 0 and difference.y != 0:
-		if not is_cell_strictly_free(
-			from_coord + Vector3i(difference.x, 0, 0), allow_nfz
-		):
+	for axis in range(3):
+		if delta[axis] == 0:
+			continue
+		var step := Vector3i.ZERO
+		step[axis] = delta[axis]
+		if not is_cell_strictly_free(from_coord + step, allow_nfz):
 			return false
-
-		if not is_cell_strictly_free(
-			from_coord + Vector3i(0, difference.y, 0), allow_nfz
-		):
+		if axes == 3 and not is_cell_strictly_free(to_coord - step, allow_nfz):
 			return false
-
-	if difference.x != 0 and difference.z != 0:
-		if not is_cell_strictly_free(
-			from_coord + Vector3i(difference.x, 0, 0), allow_nfz
-		):
-			return false
-
-		if not is_cell_strictly_free(
-			from_coord + Vector3i(0, 0, difference.z), allow_nfz
-		):
-			return false
-
-	if difference.y != 0 and difference.z != 0:
-		if not is_cell_strictly_free(
-			from_coord + Vector3i(0, difference.y, 0), allow_nfz
-		):
-			return false
-
-		if not is_cell_strictly_free(
-			from_coord + Vector3i(0, 0, difference.z), allow_nfz
-		):
-			return false
-
-	if changed_axes == 3:
-		var checks: Array[Vector3i] = [
-			from_coord + Vector3i(difference.x, 0, 0),
-			from_coord + Vector3i(0, difference.y, 0),
-			from_coord + Vector3i(0, 0, difference.z),
-
-			from_coord + Vector3i(difference.x, difference.y, 0),
-			from_coord + Vector3i(difference.x, 0, difference.z),
-			from_coord + Vector3i(0, difference.y, difference.z)
-		]
-
-		for coord in checks:
-			if not is_cell_strictly_free(coord, allow_nfz):
-				return false
-
 	return true
 
 
-func _heuristic(
-	a: Vector3i,
-	b: Vector3i
-) -> float:
-	return Vector3(
-		float(a.x - b.x),
-		float(a.y - b.y),
-		float(a.z - b.z)
-	).length()
+func _heuristic(a: Vector3i, b: Vector3i) -> float:
+	# The 18-connected grid allows pairs of different axes in one move.
+	var delta := (a - b).abs()
+	var total := delta.x + delta.y + delta.z
+	var longest := maxi(delta.x, maxi(delta.y, delta.z))
+	var pairs := mini(total >> 1, total - longest)
+	return total - (2.0 - sqrt(2.0)) * pairs
 
 
 func _reconstruct_path(
@@ -1202,27 +1081,6 @@ func _reconstruct_path(
 	total_path.reverse()
 
 	return total_path
-
-
-func _find_nearest_free_neighbor(
-	coord: Vector3i
-) -> Vector3i:
-	const DIRS: Array[Vector3i] = [
-		Vector3i(1, 0, 0),
-		Vector3i(-1, 0, 0),
-		Vector3i(0, 1, 0),
-		Vector3i(0, -1, 0),
-		Vector3i(0, 0, 1),
-		Vector3i(0, 0, -1)
-	]
-
-	for direction in DIRS:
-		var neighbor := coord + direction
-
-		if is_cell_strictly_free(neighbor):
-			return neighbor
-
-	return Vector3i(-1, -1, -1)
 
 
 # ============================================================

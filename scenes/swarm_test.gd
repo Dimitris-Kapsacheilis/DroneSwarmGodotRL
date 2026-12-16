@@ -17,6 +17,14 @@ var _airsim_status: Label
 var _shared_arena: Dictionary = {}
 
 func _enter_tree() -> void:
+	for argument in OS.get_cmdline_user_args():
+		if argument == "--map=forest":
+			$Obstacles.training_map = "forest"
+			$NoFlyZoneManager.num_zones = 0
+		elif argument == "--map=standard":
+			$Obstacles.training_map = "standard"
+	if $Obstacles.training_map == "forest":
+		$NoFlyZoneManager.num_zones = 0
 	if $Sync.interactive_training or not AirSimBridge.launch_options().get("shared_arena", false):
 		return
 	_shared_arena = SharedArena.read_layout()
@@ -85,6 +93,7 @@ func _process(_delta: float) -> void:
 func set_training_seed(value: int) -> void:
 	$"Swarm Controller".rng.seed = value
 	$Obstacles.rng.seed = value + 1
+	$Obstacles.forest_seed = value
 
 func configure_training(options: Dictionary) -> void:
 	var grid := $GridManager as GridManager
@@ -110,7 +119,9 @@ func configure_training(options: Dictionary) -> void:
 		controller.patrol_team_gain_reward_weight = options.get("patrol_team_gain_reward_weight", str(controller.patrol_team_gain_reward_weight)).to_float()
 		controller.patrol_drone_gain_reward_weight = options.get("patrol_drone_gain_reward_weight", str(controller.patrol_drone_gain_reward_weight)).to_float()
 		controller.patrol_revisit_reward_weight = options.get("patrol_revisit_reward_weight", str(controller.patrol_revisit_reward_weight)).to_float()
-	var scenario: String = options.get("scenario", "standard")
+	var scenario: String = options.get("scenario", "")
+	if scenario != "":
+		$Obstacles.training_map = "forest" if scenario == "forest" else "standard"
 	match scenario:
 		"open":
 			$NoFlyZoneManager.num_zones = 0
@@ -118,6 +129,11 @@ func configure_training(options: Dictionary) -> void:
 		"cluttered":
 			$NoFlyZoneManager.num_zones = 3
 			$Obstacles.spawn_count = 6
+		"forest":
+			$NoFlyZoneManager.num_zones = 0
+		"standard":
+			$NoFlyZoneManager.num_zones = 2
+			$Obstacles.spawn_count = 2
 	$"Swarm Controller".reset_environment()
 
 func prepare_training_transition() -> void:

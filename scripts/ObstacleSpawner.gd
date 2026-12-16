@@ -3,8 +3,21 @@ class_name ObstacleSpawner
 extends Node3D
 
 const SharedArena = preload("res://scripts/airsim/shared_arena.gd")
+const ForestTree = preload("res://scripts/maps/forest_tree.gd")
 
-@onready var grid_manager = get_node_or_null("/root/Swarm Test/GridManager")
+@export_group("Training Map")
+@export_enum("standard", "forest") var training_map := "standard"
+@export var forest_seed := 1
+@export_range(2.5, 8.0, 0.1) var forest_spacing := 4.0
+## Mean tree height as a fraction of the map's vertical extent.
+@export_range(0.1, 0.98, 0.01) var forest_height_fraction := 0.8
+## Maximum proportional variation around the mean tree height.
+@export_range(0.0, 0.5, 0.01) var forest_height_variation := 0.1
+@export_range(0.5, 20.0, 0.1) var forest_crown_width_min := 2.2
+@export_range(0.5, 20.0, 0.1) var forest_crown_width_max := 3.2
+var _forest_ground: MeshInstance3D
+
+@onready var grid_manager = get_node_or_null("../GridManager") as GridManager
 
 @export_group("Obstacle Configuration")
 @export var spawn_count: int = 8
@@ -28,15 +41,18 @@ var rng = RandomNumberGenerator.new()
 var placed_obstacles: Array[Node3D] = []
 var shared_arena: Dictionary = {}
 var _shared_root: Node3D
+var _spawn_generation := 0
 
 func _ready() -> void:
-	if grid_manager != null and "grid_size" in grid_manager:
-		spawn_box_size = Vector3(grid_manager.grid_size.x, grid_manager.grid_size.y, grid_manager.grid_size.z)
+	if grid_manager:
+		spawn_box_size = Vector3(grid_manager.grid_size) * grid_manager.cell_size
 		spawn_center = spawn_box_size * 0.5
 	rng.randomize()
 	spawn_all_obstacles()
 
 func spawn_all_obstacles() -> void:
+	_spawn_generation += 1
+	var generation := _spawn_generation
 	if not shared_arena.is_empty():
 		if not _shared_root:
 			_shared_root = Node3D.new()
@@ -50,6 +66,12 @@ func spawn_all_obstacles() -> void:
 				if grid_manager:
 					grid_manager.register_obstacle(box)
 		return
+	if training_map == "forest":
+		_spawn_forest()
+		return
+	_remove_forest_ground()
+	if spawn_count <= 0:
+		return
 	# Verify at least one scene is assigned
 	if not _has_any_valid_scene():
 		push_error("ObstacleSpawner: No PackedScenes assigned! Please assign at least one obstacle scene in the Inspector.")
@@ -57,8 +79,56 @@ func spawn_all_obstacles() -> void:
 
 	for i in range(spawn_count):
 		_spawn_single_obstacle_guaranteed()
-		if spawn_interval > 0:
+		if spawn_interval > 0 and i + 1 < spawn_count:
 			await get_tree().create_timer(spawn_interval).timeout
+			if generation != _spawn_generation or not is_inside_tree():
+				return
+
+func _remove_forest_ground() -> void:
+	if is_instance_valid(_forest_ground):
+		_forest_ground.queue_free()
+		_forest_ground = null
+
+func _spawn_forest() -> void:
+	_remove_forest_ground()
+	if DisplayServer.get_name() != "headless":
+		_forest_ground = MeshInstance3D.new()
+		var plane := PlaneMesh.new()
+		plane.size = Vector2(spawn_box_size.x, spawn_box_size.z)
+		var material := StandardMaterial3D.new()
+		material.albedo_color = Color(0.22, 0.29, 0.12)
+		plane.material = material
+		_forest_ground.mesh = plane
+		_forest_ground.position = Vector3(spawn_box_size.x * 0.5, 0.02, spawn_box_size.z * 0.5)
+		add_child(_forest_ground)
+	var forest_rng := RandomNumberGenerator.new()
+	forest_rng.seed = forest_seed
+	var x := forest_spacing * 0.5
+	while x < spawn_box_size.x:
+		var z := forest_spacing * 0.5
+		while z < spawn_box_size.z:
+			var px := clampf(x + forest_rng.randf_range(-0.25, 0.25) * forest_spacing, 1.5, spawn_box_size.x - 1.5)
+			var pz := clampf(z + forest_rng.randf_range(-0.25, 0.25) * forest_spacing, 1.5, spawn_box_size.z - 1.5)
+			# Leave a clear launch area near the origin.
+			if Vector2(px - 1.5, pz - 1.5).length() > spawn_safe_radius + 1.5:
+				var map_height := spawn_box_size.y
+				var height := clampf(
+					map_height * forest_height_fraction * forest_rng.randf_range(1.0 - forest_height_variation, 1.0 + forest_height_variation),
+					0.1, map_height
+				)
+				var width := forest_rng.randf_range(
+					minf(forest_crown_width_min, forest_crown_width_max),
+					maxf(forest_crown_width_min, forest_crown_width_max)
+				)
+				var tree := ForestTree.create(height, width, forest_rng.randf())
+				tree.position = Vector3(px, 0, pz)
+				tree.add_to_group("obstacles")
+				add_child(tree)
+				placed_obstacles.append(tree)
+				if grid_manager:
+					grid_manager.register_obstacle(tree)
+			z += forest_spacing
+		x += forest_spacing
 
 func _spawn_single_obstacle_guaranteed() -> void:
 	var is_flying = rng.randf() < 0.5
@@ -266,19 +336,17 @@ func _find_nfz_recursive(node: Node, found: Array) -> void:
 		_find_nfz_recursive(child, found)
 
 func reset_obstacles() -> void:
+	# Leave shared geometry and obstacles owned by other scenes alone.
+	if shared_arena.is_empty():
+		for obstacle in placed_obstacles:
+			if not is_instance_valid(obstacle):
+				continue
+			if obstacle.get_parent() == self:
+				remove_child(obstacle)
+				obstacle.queue_free()
 	placed_obstacles.clear()
-	if not shared_arena.is_empty():
-		spawn_all_obstacles()
-		return
-
-	var current_obstacles = get_tree().get_nodes_in_group("obstacles")
-	for obs in current_obstacles:
-		obs.remove_from_group("obstacles")
-		obs.queue_free()
-		if obs.get_parent():
-			obs.get_parent().remove_child(obs)
-
 	spawn_all_obstacles()
+
 
 func setup_obstacle_collision(obstacle: Node3D) -> void:
 	if obstacle is CollisionObject3D:

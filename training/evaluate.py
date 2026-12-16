@@ -17,7 +17,7 @@ from patrol_eval import ScriptedSweep, fixed_window_scores, patrol_report
 from run_records import append_settings, create_run, read_settings
 from train_sb3 import (
     ACTION_METRICS, CATEGORICAL_MODES, ENV_OPTIONS, METRIC_NAMES, add_bridge_options, add_geometry_options, add_heat_options,
-    open_environment, validate_heat_options,
+    open_environment, validate_heat_options, validate_trajectory_checkpoint,
 )
 
 
@@ -47,14 +47,29 @@ def predict_actions(model, obs, ready, action_space, deterministic):
     return actions
 
 
-def hold_action(positions, grid_size, action_size):
-    cells = np.floor(positions * grid_size).clip(0, grid_size - 1)
-    waypoint = (2 * cells / np.maximum(grid_size - 1, 1) - 1).astype(np.float32)
-    return np.tile(waypoint, (1, action_size // 3))
+def random_trajectory(observations, horizon, rng):
+    """Use the same boundary constraints and retained prefix as the learned actor."""
+    axes = np.eye(3, dtype=int)
+    directions = np.stack((axes, -axes), axis=1).reshape(6, 3)
+    plan = observations[:, -4*horizon:].reshape(len(observations), horizon, 4)
+    room = np.rint(observations[:, -4*horizon-6:-4*horizon] * horizon)
+    offset = np.zeros((len(plan), 3), dtype=int)
+    actions = np.empty((len(plan), horizon), dtype=np.int64)
+    for i in range(horizon):
+        scores = rng.random((len(plan), 6))
+        scores[offset @ directions.T >= room] = -1
+        retained = (plan[:, i, :3] @ directions.T).argmax(1)
+        actions[:, i] = np.where(plan[:, i, 3] > 0.5, retained, scores.argmax(1))
+        offset += directions[actions[:, i]]
+    return actions
 
 
 def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
     results = []
+    # Trajectory has no hold token. The idle reference uses a zero local offset.
+    if model is None and baseline == "idle" and (args.action_mode or "trajectory") == "trajectory":
+        args = copy(args)
+        args.action_mode = "local_step"
     with open_environment(args) as env:
         settings = env.venv.get_run_settings()[0]
         if args.mission == "patrol" and not settings.get("patrol_revisit_seconds"):
@@ -62,10 +77,11 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
         if bool(settings.get("macro_actions")) != args.macro_actions:
             raise RuntimeError("The simulation did not apply the requested decision mode.")
         categorical_count = CATEGORICAL_MODES.get(settings.get("action_mode"))
-        grid_size = np.asarray(settings["grid_size"])
         if model is not None:
             env = load_normalized_env(checkpoint, env, training=False)
             check_for_correct_spaces(env, model.observation_space, model.action_space)
+            if settings.get("action_mode") == "trajectory":
+                validate_trajectory_checkpoint(model, env)
             set_random_seed(args.seed)
         obs = env.reset()
         rng = np.random.default_rng(args.seed)
@@ -80,7 +96,10 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
             elif baseline == "random":
                 count = env.num_envs if ready is None else int(ready.sum())
                 shape = (count, *env.action_space.shape)
-                if categorical_count is not None:
+                if settings.get("action_mode") == "trajectory":
+                    states = obs["obs"] if ready is None else obs["obs"][ready]
+                    action = random_trajectory(states, shape[1], rng)
+                elif categorical_count is not None:
                     action = rng.integers(0, categorical_count, size=shape, dtype=np.int64)
                 else:
                     action = rng.uniform(-1, 1, size=shape).astype(np.float32)
@@ -93,7 +112,7 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
             elif settings.get("action_mode") == "local_step":
                 action = np.zeros((env.num_envs, 3), dtype=np.float32)
             else:
-                action = hold_action(obs["obs"][:, :3], grid_size, env.action_space.shape[0])
+                raise ValueError("No idle command for the requested action mode")
             obs, rewards, dones, infos = env.step(action)
             episode_reward += rewards
             if ready is not None:
@@ -102,6 +121,7 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
                 continue
             info = infos[0]
             metrics = {name: info[name] for name in METRIC_NAMES}
+            metrics["hit_nfz"] = any(agent["hit_nfz"] for agent in infos)
             for name in dict.fromkeys((*ACTION_METRICS, *ACTION_COUNTS)):
                 metrics[name] = mean(agent[name] for agent in infos)
             metrics["patrol_drone_heat_gain"] = mean(agent["patrol_drone_heat_gain"] for agent in infos)
@@ -173,7 +193,7 @@ def main():
     add_heat_options(parser)
     add_geometry_options(parser)
     add_bridge_options(parser)
-    parser.add_argument("--scenarios", choices=("open", "standard", "cluttered"), nargs="+")
+    parser.add_argument("--scenarios", choices=("open", "standard", "cluttered", "forest"), nargs="+")
     parser.add_argument("--seeds", type=int, nargs="+", default=(101, 202))
     parser.add_argument("--episodes", type=int, default=2)
     parser.add_argument("--max_episode_timesteps", type=int)

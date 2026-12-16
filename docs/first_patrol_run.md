@@ -19,7 +19,7 @@ $godot = Join-Path $env:USERPROFILE "Documents\godot.exe"
 .\.venv\Scripts\tensorboard.exe --logdir training\runs
 ```
 
-The smoke test checks one PPO update. Both commands use the regular map with obstacles and no-fly zones. A full patrol episode lasts up to 90 simulated seconds. The macro collector finishes the current episode before updating.
+The smoke test checks one PPO training iteration with 24 drone decisions. The default trajectory actor predicts 20 adjacent steps, commits three and executes one before replanning. Both commands use the regular map with obstacles and no-fly zones. A full patrol episode lasts up to 90 simulated seconds. Once the rollout reaches its decision target, Macro PPO updates at the next point when all drones are ready or the episode ends.
 
 The optional controller experiments below use these separate settings:
 
@@ -38,7 +38,7 @@ Each run gets a unique directory under `training/runs/`. Keep the settings, epis
 
 ```powershell
 $test = "$env:USERPROFILE\Documents\GitHub\DroneSwarmGodotRL\training\Test-Patrol.ps1"
-& $test -Run RUN_NAME -CompareSweep -CompareRandom -CompareIdle
+& $test -Run RUN_NAME -CompareRandom -CompareIdle
 ```
 
 Replace `RUN_NAME` with the training folder name. The evaluator restores the run settings and writes a new folder under `training/runs/evaluation/`. Start with `patrol_report.md` for a comparison table and paired wins, then use `episodes.csv` for each seed. The stationary reference holds position; random samples the action space; the scripted sweep prefers cooler, clear axial moves with short-term memory. All are subject to the same simulator checks. `-CompareSweep` supports `bounded_routes` and `discrete`. Add `-Render` to watch a checkpoint; see the [checkpoint guide](training_setup.md#verify-a-checkpoint).
@@ -49,7 +49,7 @@ Read **Completed** first: reaching the time cap is not a patrol success, but fai
 
 Name your next experiment `patrol_v02` and change one training variable at a time. `-RevisitRewardWeight 300` is the new default shared bonus for qualifying team revisits; `-RevisitRewardWeight 0` removes the bonus but still records the metric. Both retain the continuous heat reward, heat gain, long decay, and collision penalties. For a controlled experiment, start two runs from the same trusted checkpoint (`-ResumeFrom`), using the same `-Seed`, steps, and other settings, changing only that weight. A resume creates a separate run folder and does not overwrite the source.
 
-Evaluate the two resulting checkpoints together with `-Checkpoints` (absolute paths accepted), `-CompareSweep` and the same held-out `-Seeds`. Use one common `-Run` record so both see the same decay, scenario, NFZ rules and episode length. `-EpisodeTicks` can override a legacy run's short cap; use 5400 for a 90-second trial at action repeat 1. Compare both the mean and how many paired seeds improved; check the replay if a policy survives but rarely revisits. Training return and the return-based `best_model.zip` are not proof of better patrol. The observation and action spaces did not change, so existing compatible checkpoints remain evaluable.
+Evaluate the two resulting checkpoints together with `-Checkpoints` (absolute paths accepted) and the same held-out `-Seeds`. Use one common `-Run` record so both see the same decay, scenario, NFZ rules and episode length. `-EpisodeTicks` can override a legacy run's short cap; use 5400 for a 90-second trial at action repeat 1. Compare both the mean and how many paired seeds improved; check the replay if a policy survives but rarely revisits. Training return and the return-based `best_model.zip` are not proof of better patrol. Start fresh for the new trajectory interface.
 
 To compare trainers or network sizes with the Python CLI, use a different experiment name and keep the environment flags fixed.
 
@@ -77,6 +77,6 @@ Pass `--action_mode discrete` to `evaluate.py` for that checkpoint. Use the same
 
 ## 7. Try Bounded Routes
 
-Use `--action_mode bounded_routes --mpc_prediction_horizon 20 --mpc_execution_steps 3 --action_repeat 8` to train a fresh model that chooses one of 19 world-bounded routes. It can still propose routes through NFZs or obstacles and receive rejection feedback. Leave the existing `trajectory` mode selected to train absolute waypoint coordinates instead.
+Use `--action_mode bounded_routes --mpc_prediction_horizon 20 --mpc_execution_steps 3 --action_repeat 8` to train a fresh model that chooses one of 19 world-bounded routes. It can still propose routes through NFZs or obstacles and receive rejection feedback.
 
 Repeat 8 gives the drone twice as many simulation ticks between decisions as repeat 4. It does not force the previous batch to finish. Check `busy_action_pct` rather than assuming it is zero. When comparing both repeats over the same 80 simulated seconds, set the episode cap to 1,200 at repeat 4 and 600 at repeat 8. The training transition budget is separate from simulated episode duration.
