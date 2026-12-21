@@ -1,5 +1,6 @@
 [CmdletBinding()]
 param(
+    [ValidateSet('legacy', 'shadow', 'enforce')][string]$AdjacentSafety,
     [Parameter(Mandatory)][string]$Run,
     [string[]]$Checkpoints,
     [ValidateSet('open', 'standard', 'cluttered', 'forest')][string[]]$Scenarios,
@@ -12,12 +13,17 @@ param(
     [ValidateSet('block', 'penalize')][string]$NfzMode,
     [string]$GodotPath = (Join-Path $env:USERPROFILE 'Documents\godot.exe'),
     [switch]$Render,
+    [switch]$Plots,
     [switch]$AirSim,
     [string]$AirSimUrl,
     [switch]$CompareRandom,
     [switch]$CompareIdle,
     [switch]$CompareSweep,
-    [switch]$Stochastic
+    [switch]$CompareHeuristic,
+    [switch]$Stochastic,
+    [switch]$LegacyContract,
+    [string]$Manifest,
+    [ValidateSet('selection', 'final')][string]$Split
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,20 +49,27 @@ $models = foreach ($checkpoint in $Checkpoints) {
     (Resolve-Path -LiteralPath $checkpoint).Path
 }
 $evalArgs = @('--match_run', $Run, '--godot_path', $GodotPath, '--port', $Port, '--episodes', $Episodes)
-$evalArgs += @('--seeds') + $Seeds + @('--model') + $models
+if (-not $Manifest -or $PSBoundParameters.ContainsKey('Seeds')) { $evalArgs += @('--seeds') + $Seeds }
+$evalArgs += @('--model') + $models
+if ($Manifest) { $evalArgs += @('--manifest', (Resolve-Path -LiteralPath $Manifest).Path) }
+if ($Split) { $evalArgs += @('--split', $Split) }
 if ($Scenarios) { $evalArgs += @('--scenarios') + $Scenarios }
+if ($AdjacentSafety) { $evalArgs += @('--adjacent_safety', $AdjacentSafety) }
 if ($Render) { $evalArgs += '--viz' }
+if ($Plots) { $evalArgs += '--plots' }
 if ($AirSim) { $evalArgs += '--airsim_bridge' }
 if ($AirSimUrl) { $evalArgs += @('--airsim_url', $AirSimUrl) }
 if ($PSBoundParameters.ContainsKey('Speedup')) { $evalArgs += @('--speedup', $Speedup) }
-elseif ($Render) { $evalArgs += @('--speedup', 1) }
+elseif ($Render -and -not $Manifest) { $evalArgs += @('--speedup', 1) }
 if ($NfzMode) { $evalArgs += @('--nfz_training', $NfzMode) }
 if ($PSBoundParameters.ContainsKey('EpisodeTicks')) { $evalArgs += @('--max_episode_timesteps', $EpisodeTicks) }
 if ($PSBoundParameters.ContainsKey('RevisitSeconds')) { $evalArgs += @('--patrol_revisit_seconds', $RevisitSeconds.ToString([System.Globalization.CultureInfo]::InvariantCulture)) }
 if ($CompareRandom) { $evalArgs += '--compare_random' }
 if ($CompareIdle) { $evalArgs += '--compare_idle' }
 if ($CompareSweep) { $evalArgs += '--compare_sweep' }
+if ($CompareHeuristic) { $evalArgs += '--compare_heuristic' }
 if ($Stochastic) { $evalArgs += '--stochastic' }
+if ($LegacyContract) { $evalArgs += '--legacy_contract' }
 
 Push-Location -LiteralPath $project
 try {

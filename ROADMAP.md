@@ -33,6 +33,15 @@ Begin Graph MARL design alongside benchmarking. Once the baseline is usable, com
 
 ## Evidence of progress
 
+### Implementation status
+
+- **Contract and provenance** — implemented versioned simulator contracts, checkpoint indexing, isolated NFZ seeding and reset hashes. Headless regression and a CPU smoke train/replay passed on Godot 4.3. See [benchmark protocol](docs/benchmark_protocol.md).
+- **Benchmarking** — implemented draft manifests, keyed pairing, selection and coverage reporting. An eight-tick two-scenario, two-seed smoke produced 16 rows for two checkpoints and two references. Full-length pilot, seed-history review and held-out evaluation remain pending.
+- **Graph policies** — implemented opt-in one-hop features and fixed rosters. CPU smoke training and replay passed for sizes 1, 2, 3, 4 and 6. Matched comparisons remain pending.
+- **Following and formation** — implemented seeded simulation routes, scoring, observations and reference replay. Deterministic fixtures, short CPU training and full-length single-seed replay passed. These runs do not establish policy performance. Full matched comparisons remain pending. See [route missions](docs/route_missions.md).
+- **AirSim** — extended optional mirror context and local trace recording. A mock bridge passed. Independent dynamics and live parity remain pending.
+- **Hardware readiness** — proposed review gates and offline trace rejection checks are documented in [deployment readiness](docs/deployment_readiness.md). Platform-specific and physical validation remain pending.
+
 - Regression checks pass for Python, Godot, and the bridge.
 - A fresh trajectory checkpoint can train and replay with matching settings.
 - Held-out reports show paired comparisons and clearly separate survival, heat, and revisit results.
@@ -42,3 +51,7 @@ Begin Graph MARL design alongside benchmarking. Once the baseline is usable, com
 - AirSim integration and hardware safety validation provide evidence for deployment readiness.
 
 These are proposed milestones. Current performance against the baselines has not been established by this roadmap.
+
+### Adjacent26 safety validation
+
+Joint swept geometry and opt-in arbitration are implemented for the local three-drone coverage workflow. The boundary swap fixture covers legacy, shadow and enforced execution with permuted order. Continue matched frozen-policy trials to quantify intervention frequency and completion changes before considering new training or Graph MARL. Real-world safety and AirSim validation remain open.

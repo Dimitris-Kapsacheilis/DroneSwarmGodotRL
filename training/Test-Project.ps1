@@ -42,15 +42,26 @@ try {
     Invoke-GodotCheck grid_state -Headless
     Invoke-GodotCheck grid_navigation -Headless
     Invoke-GodotCheck forest_map -Headless
+    Invoke-GodotCheck forest_suite -Headless
+    Invoke-GodotCheck coverage_time_reward -Headless
     Invoke-GodotCheck sensor_occlusion -Headless
     Invoke-GodotCheck individual_penalties -Headless
     Invoke-GodotCheck shared_arena -Headless -UserArgs @('--airsim_shared_arena')
     Invoke-GodotCheck avoidance -Headless
     Invoke-GodotCheck controller_learning -Headless
+    Invoke-GodotCheck hud_input -Headless
+    Invoke-GodotCheck edge_indicators -Headless
+    Invoke-GodotCheck adjacent_conflicts -Headless
+    Invoke-GodotCheck adjacent_bumper_timing -Headless
+    Invoke-GodotCheck adjacent_boundary_swap -Headless
+    Invoke-GodotCheck adjacent_joint_geometry -Headless
+    Invoke-GodotCheck swarm_collisions -Headless
+    Invoke-GodotCheck route_missions -Headless
     & $python -u training/check_env.py --godot_path $GodotPath --port $Port
     if ($LASTEXITCODE -ne 0) { throw 'Godot/Python integration checks failed.' }
 
     if ($Render) {
+        Invoke-GodotCheck drone_visibility
         Invoke-GodotCheck patrol_render
         Invoke-GodotCheck sandbox
     }

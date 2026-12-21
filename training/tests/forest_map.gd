@@ -15,6 +15,7 @@ func _run() -> void:
 	var spawner := Spawner.new()
 	spawner.training_map = "forest"
 	spawner.forest_seed = 42
+	spawner.randomize_forest_each_episode = false
 	arena.add_child(spawner)
 	var positions: Array[Vector3] = []
 	for tree in spawner.placed_obstacles:
@@ -31,9 +32,25 @@ func _run() -> void:
 	valid = valid and spawner.placed_obstacles.size() == count and grid.obstacle_registry.size() == count
 	for i in range(count):
 		valid = valid and spawner.placed_obstacles[i].position == positions[i]
+	spawner.randomize_forest_each_episode = true
+	spawner.reset_forest_sequence(42)
+	spawner.reset_obstacles()
+	var first := _layout(spawner)
+	spawner.reset_obstacles()
+	var second := _layout(spawner)
+	spawner.reset_forest_sequence(42)
+	spawner.reset_obstacles()
+	valid = valid and first != second and first == _layout(spawner)
 	if valid:
 		print("Passed forest map: %d trees, registered and reproducible" % count)
 	else:
 		push_error("Forest map registration or reproducibility failed")
 	arena.queue_free()
 	quit(0 if valid else 1)
+
+func _layout(spawner: ObstacleSpawner) -> Array:
+	var result: Array = []
+	for tree in spawner.placed_obstacles:
+		var shape := tree.get_child(tree.get_child_count() - 1) as CollisionShape3D
+		result.append([tree.position, shape.position, (shape.shape as BoxShape3D).size])
+	return result

@@ -23,6 +23,11 @@ Change a mission's scoring in the mission and controller code, not in the Python
 | `training/Test-Patrol.ps1` | Headless evaluation or rendered replay. Uses `evaluate.py` and restores the recorded environment settings. |
 | `training/Test-Project.ps1` | Python unit tests, Godot grid and avoidance checks, and Godot/Python integration. Add `-Render` to test the trail and sandbox UI. |
 | `training/tests/` | Automated fixtures; not required by the exported game. |
+| `training/contracts.py`, `training/checkpoints.py` | Simulator contract validation and checkpoint identities. |
+| `training/benchmark.py`, `training/experiments/` | Matched trial validation and experiment manifests. |
+| `training/freeze_benchmark.py` | Checkpoint selection from complete validation results. |
+| `scripts/missions/route_mission.gd` | Seeded following and formation simulation state and scoring. |
+| `training/trace_readiness.py` | Offline trace review with no hardware transport. |
 | `training/legacy/`, `scripts/legacy/` | Archived experiments and the disconnected voxel snapshot logger. |
 
 The older root trainer, `stable_baselines3_example.py` and `run_inference.py` remain available for old workflows. Use the launchers above for new runs. See [training setup](training_setup.md) and the [RL interface](rl_interface.md) before changing an experiment.

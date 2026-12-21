@@ -9,7 +9,7 @@ extends Node3D
 @export var octree_step_size: int = 3
 
 @export_group("Mission")
-@export_enum("coverage", "patrol") var mission: String = "coverage"
+@export_enum("coverage", "patrol", "following", "formation") var mission: String = "coverage"
 @export_enum("auto", "legacy", "box", "cone") var sensor_shape: String = "auto"
 ## Simulated seconds for a fully heated voxel to cool to zero.
 @export_range(0.5, 600.0) var heat_decay_seconds := 300.0
@@ -20,7 +20,64 @@ extends Node3D
 @export_range(10.0, 170.0) var cone_fov_degrees := 90.0
 @export_range(0.05, 2.0) var trail_refresh_seconds := 0.25
 
+@export_group("Unvisited Coverage Visualization")
+@export_enum("Auto at 80%", "Always", "Off") var unvisited_display_mode := 0
+var _unvisited_mesh: MultiMeshInstance3D
+var _unvisited_dirty := true
+var _unvisited_refresh_ms := 0
+
+func _update_unvisited_visual() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var show_cells := mission == "coverage" and (unvisited_display_mode == 1 or
+		(unvisited_display_mode == 0 and get_coverage_percentage() >= 80.0))
+	if not show_cells:
+		if is_instance_valid(_unvisited_mesh):
+			_unvisited_mesh.visible = false
+		return
+	if not is_instance_valid(_unvisited_mesh):
+		_unvisited_mesh = MultiMeshInstance3D.new()
+		_unvisited_mesh.name = "UnvisitedCoverage"
+		_unvisited_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var marker := BoxMesh.new()
+		marker.size = Vector3.ONE * cell_size * 0.38
+		var material := StandardMaterial3D.new()
+		material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		material.albedo_color = Color(1.0, 0.0, 1.0)
+		material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		# Remaining pockets stay visible behind trees and visited trails.
+		material.no_depth_test = true
+		material.render_priority = 3
+		marker.material = material
+		var marker_instances := MultiMesh.new()
+		marker_instances.transform_format = MultiMesh.TRANSFORM_3D
+		marker_instances.mesh = marker
+		_unvisited_mesh.multimesh = marker_instances
+		add_child(_unvisited_mesh)
+		_unvisited_dirty = true
+	_unvisited_mesh.visible = true
+	var now := Time.get_ticks_msec()
+	if not _unvisited_dirty or now - _unvisited_refresh_ms < 500:
+		return
+	_unvisited_refresh_ms = now
+	var cells: Array[Vector3i] = []
+	for x in range(grid_size.x):
+		for y in range(grid_size.y):
+			for z in range(grid_size.z):
+				var cell := Vector3i(x, y, z)
+				if not visited_cells.has(cell) and is_cell_strictly_free(cell):
+					cells.append(cell)
+	var instances := _unvisited_mesh.multimesh
+	instances.instance_count = cells.size()
+	for i in range(cells.size()):
+		instances.set_instance_transform(i, Transform3D(Basis.IDENTITY, grid_to_world(cells[i])))
+	_unvisited_dirty = false
+
 const PatrolHeat = preload("res://scripts/missions/patrol_heat.gd")
+const RouteMission = preload("res://scripts/missions/route_mission.gd")
+var route_mission
+var mission_seed := 1
+var _route_markers: Array[MeshInstance3D] = []
 const PATROL_TRAIL_SHADER = preload("res://scripts/missions/patrol_trail.gdshader")
 const HEAT_TRAIL_ID := -1
 const FRONTIER_STEP := 4
@@ -42,6 +99,33 @@ var _patrol_frontier_candidates: Array[Vector3] = []
 
 func is_patrol() -> bool:
 	return mission == "patrol"
+
+func is_route_mission() -> bool:
+	return mission in ["following", "formation"]
+
+func reset_route_mission(drones: Array) -> bool:
+	for marker in _route_markers:
+		marker.queue_free()
+	_route_markers.clear()
+	route_mission = null
+	if not is_route_mission():
+		return true
+	route_mission = RouteMission.new()
+	var valid: bool = route_mission.reset(mission, mission_seed, self, drones)
+	if valid and DisplayServer.get_name() != "headless":
+		for i in range(drones.size() if mission == "formation" else 1):
+			var marker := MeshInstance3D.new()
+			var sphere := SphereMesh.new()
+			sphere.radius = 0.3
+			sphere.height = 0.6
+			marker.mesh = sphere
+			var material := StandardMaterial3D.new()
+			material.albedo_color = Color(1.0, 0.7, 0.1)
+			material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			marker.material_override = material
+			add_child(marker)
+			_route_markers.append(marker)
+	return valid
 
 func get_live_patrol_heat(cell: Vector3i) -> float:
 	return maxf(0.0, patrol_heat.get_heat(cell, heat_decay_seconds) - _heat_elapsed / heat_decay_seconds)
@@ -114,6 +198,10 @@ func _ready() -> void:
 
 
 func _physics_process(delta: float) -> void:
+	if is_route_mission():
+		if route_mission:
+			route_mission.advance(delta, self, get_tree().get_nodes_in_group("drones"))
+		return
 	if is_patrol():
 		_heat_elapsed += delta
 		_heat_sample_elapsed += delta
@@ -180,6 +268,10 @@ func sample_sensor_footprints() -> void:
 func _process(_delta: float) -> void:
 	if DisplayServer.get_name() == "headless":
 		return
+	_update_unvisited_visual()
+	if route_mission:
+		for i in range(_route_markers.size()):
+			_route_markers[i].global_position = route_mission.frame + (route_mission.slots[i] if mission == "formation" else Vector3.ZERO)
 	if is_patrol() and _heat_material != null:
 		var since_upload := maxf(patrol_heat.elapsed + _heat_elapsed - _heat_upload_time, 0.0)
 		_heat_material.set_shader_parameter("cooling_since_upload", since_upload / heat_decay_seconds)
@@ -552,6 +644,7 @@ func reset_grid() -> void:
 
 
 func clear_sensor_history() -> void:
+	_unvisited_dirty = true
 	patrol_heat.reset()
 	_frontier_frame = -1
 	_heat_elapsed = 0.0
@@ -581,6 +674,7 @@ func clear_sensor_history() -> void:
 				mm.instance_count = 0
 
 func _update_total_traversable_count() -> void:
+	_unvisited_dirty = true
 	var blocked_count := obstacle_cells.size()
 
 	for coord in blocked_cells:
@@ -776,6 +870,7 @@ func _apply_obstacle_cells(cells: Dictionary) -> void:
 
 
 func _erase_sensor_cell(coord: Vector3i) -> void:
+	_unvisited_dirty = true
 	_coverage_frontiers.erase(coord)
 	if visited_cells.erase(coord) and not is_patrol():
 		for offset in FACE_OFFSETS:
@@ -874,6 +969,7 @@ func _mark_visited(coord: Vector3i) -> void:
 	if visited_cells.has(coord):
 		return
 	visited_cells[coord] = true
+	_unvisited_dirty = true
 	if is_patrol():
 		return
 	# Maintain the exact coverage boundary as cells are discovered. A
@@ -899,7 +995,7 @@ func get_frontier_centroids(
 		return frontiers
 
 	var distances: Array[float] = []
-	var candidates: Array = _get_patrol_frontier_candidates() if is_patrol() else _coverage_frontiers.values()
+	var candidates: Array = [] if is_route_mission() else (_get_patrol_frontier_candidates() if is_patrol() else _coverage_frontiers.values())
 	for world_pos: Vector3 in candidates:
 		var distance := world_pos.distance_squared_to(observer_position)
 		if frontiers.size() == max_count and distance >= distances[-1]:

@@ -22,6 +22,13 @@ var is_active_for_input: bool = false
 var _manual_initialized: bool = false
 
 func _ready() -> void:
+	var viewport := get_viewport()
+	if not viewport.has_meta("drone_edge_indicators"):
+		viewport.set_meta("drone_edge_indicators", true)
+		var layer := CanvasLayer.new()
+		layer.layer = 5
+		viewport.add_child.call_deferred(layer)
+		layer.add_child(preload("res://scripts/drone_edge_indicators.gd").new())
 	far = 1000.0
 	fov = 65.0
 	_init_camera_mode()
@@ -41,7 +48,7 @@ func _init_camera_mode() -> void:
 		_:
 			projection = Camera3D.PROJECTION_PERSPECTIVE
 
-func _input(event: InputEvent) -> void:
+func _unhandled_input(event: InputEvent) -> void:
 	if current_mode != CameraMode.MANUAL:
 		return
 		
@@ -84,24 +91,28 @@ func _process(delta: float) -> void:
 ## Places the camera at an elevated 3D diagonal looking directly at the grid/swarm
 func reset_manual_camera_view() -> void:
 	projection = Camera3D.PROJECTION_PERSPECTIVE
-	var target_center = Vector3(50, 10, 50)
-	var max_dim = 60.0
+	if not is_instance_valid(grid_manager):
+		return
 
-	if is_instance_valid(grid_manager):
-		target_center = Vector3(
-			grid_manager.grid_size.x * 0.5,
-			grid_manager.grid_size.y * 0.3,
-			grid_manager.grid_size.z * 0.5
-		)
-		max_dim = max(grid_manager.grid_size.x, grid_manager.grid_size.z)
-
-	var leader = _get_target_drone()
-	if is_instance_valid(leader):
-		target_center = leader.global_position
-
-	# Position camera diagonally backward and upward
-	var cam_offset = Vector3(-max_dim * 0.8, max_dim * 0.7, -max_dim * 0.8)
-	global_position = target_center + cam_offset
+	# Frame the entire world volume, even when the leader starts near a corner.
+	var extent := Vector3(grid_manager.grid_size) * float(grid_manager.cell_size)
+	var target_center := extent * 0.5
+	var outward := Vector3(-1.0, 1.15, -1.0).normalized()
+	var view_basis := Basis.looking_at(-outward, Vector3.UP)
+	var viewport_size := get_viewport().get_visible_rect().size
+	var aspect := maxf(0.1, viewport_size.x / maxf(1.0, viewport_size.y))
+	keep_aspect = Camera3D.KEEP_HEIGHT
+	var vertical_tan := tan(deg_to_rad(fov * 0.5))
+	var horizontal_tan := vertical_tan * aspect
+	var distance := 0.0
+	for x in [0.0, 1.0]:
+		for y in [0.0, 1.0]:
+			for z in [0.0, 1.0]:
+				var corner := Vector3(extent.x * x, extent.y * y, extent.z * z)
+				var local_corner := view_basis.inverse() * (corner - target_center)
+				var depth_needed := maxf(absf(local_corner.x) / horizontal_tan, absf(local_corner.y) / vertical_tan)
+				distance = maxf(distance, local_corner.z + depth_needed * 1.15)
+	global_position = target_center + outward * distance
 	look_at(target_center, Vector3.UP)
 
 	# Synchronize rotation variables
@@ -110,6 +121,8 @@ func reset_manual_camera_view() -> void:
 	_manual_initialized = true
 
 func _manual_camera_movement(delta: float) -> void:
+	if get_tree().root.gui_get_focus_owner() != null:
+		return
 	# Only move if right click is holding or if key is pressed
 	var move_speed = 40.0 * delta
 	var forward = -global_transform.basis.z

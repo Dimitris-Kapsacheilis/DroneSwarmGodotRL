@@ -1,9 +1,11 @@
 [CmdletBinding()]
 param(
+    [ValidateSet('legacy', 'shadow', 'enforce')][string]$AdjacentSafety,
     [ValidateRange(1, 2147483647)][int]$Steps = 50000,
     [ValidateRange(0, 2147483646)][int]$Seed = 1,
     [ValidateRange(1024, 65535)][int]$Port = 11008,
     [ValidateRange(1, 120)][int]$Speedup = 4,
+    [ValidateRange(1, 64)][int]$Parallel = 1,
     [ValidateRange(0, 2147483647)][int]$LogEvery = 5,
     [ValidateRange(1, 2147483647)][int]$EpisodeTicks = 5400,
     [ValidateRange(0.5, 600.0)][double]$HeatDecaySeconds = 300.0,
@@ -53,7 +55,7 @@ $nfz = if ($BlockNfz -or ($PSBoundParameters.ContainsKey('PenalizeNfz') -and -no
 $invariant = [System.Globalization.CultureInfo]::InvariantCulture
 
 $trainArgs = @(
-    '--godot_path', $GodotPath, '--device', $Device, '--speedup', $Speedup, '--port', $Port, '--seed', $Seed,
+    '--godot_path', $GodotPath, '--device', $Device, '--speedup', $Speedup, '--port', $Port, '--seed', $Seed, '--n_parallel', $Parallel,
     '--scenario', $Scenario, '--mission', 'patrol', '--action_mode', 'trajectory',
     '--macro_actions', '--mpc_prediction_horizon', '20', '--mpc_execution_steps', '3',
     '--action_repeat', '1', '--max_episode_timesteps', $EpisodeTicks, '--n_steps', $rolloutSteps,
@@ -66,6 +68,7 @@ $trainArgs = @(
     '--timesteps', $Steps, '--experiment_name', $Experiment, '--nfz_training', $nfz,
     '--episode_log_every', $LogEvery
 )
+if ($AdjacentSafety) { $trainArgs += @('--adjacent_safety', $AdjacentSafety) }
 if ($Render) { $trainArgs += '--viz' }
 if ($AirSim) { $trainArgs += '--airsim_bridge' }
 if ($AirSimUrl) { $trainArgs += @('--airsim_url', $AirSimUrl) }

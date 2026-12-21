@@ -5,12 +5,20 @@ from unittest.mock import Mock
 import numpy as np
 from gymnasium.spaces import MultiDiscrete
 
-from evaluate import apply_recorded_options, predict_actions
+from evaluate import apply_recorded_options, heuristic_trajectory, predict_actions
 from patrol_eval import ScriptedSweep, fixed_window_scores, patrol_report
 from train_sb3 import ENV_OPTIONS
 
 
 class EvaluateTest(unittest.TestCase):
+    def test_heuristic_retains_prefix_and_uses_neighbor_interest(self):
+        obs = np.zeros((1, 184), dtype=np.float32)
+        obs[:, -22:-16] = [1/4, 3/4, 3/4, 3/4, 3/4, 3/4]
+        obs[:, -16:-12] = [1, 0, 0, 1]
+        obs[:, -34:-22].reshape(1, 6, 2)[:, 2] = [1, 1]
+        actions = heuristic_trajectory(obs, 4, np.random.default_rng(1))
+        self.assertEqual(actions[0, :2].tolist(), [0, 2])
+
     def test_record_restores_effective_settings_and_preserves_overrides(self):
         args = argparse.Namespace(**dict.fromkeys((*ENV_OPTIONS, "speedup", "action_repeat", "macro_actions")))
         args.scenario = "cluttered"
@@ -57,6 +65,7 @@ class EvaluateTest(unittest.TestCase):
 
     def test_fixed_window_counts_missing_time_and_reports_paired_wins(self):
         episode = dict(episode_timesteps=50, patrol_mean_heat_pct=10, patrol_mean_cold_pct=60,
+                       scenario="open", seed=101, episode=1, layout_hash="layout", start_state_hash="start",
                        coverage_pct=20, patrol_revisited_pct=0.5, time_limit=False,
                        hit_nfz=True, hit_obstacle=False, hit_teammate=False)
         episode.update(fixed_window_scores(episode, 100))
@@ -64,4 +73,5 @@ class EvaluateTest(unittest.TestCase):
         full = {**episode, "patrol_window_heat_pct": 6, "time_limit": True}
         report = patrol_report({("open", "a"): [episode], ("open", "sweep"): [full]},
                                [("PPO", "a"), ("sweep", "sweep")], [101], 90, 30)
-        self.assertIn("PPO vs sweep: -1.00 pp window heat; higher on 0/1", report)
+        self.assertIn("PPO vs sweep: -1.00 pp window heat", report)
+        self.assertIn("0/0/1 seed wins/ties/losses", report)

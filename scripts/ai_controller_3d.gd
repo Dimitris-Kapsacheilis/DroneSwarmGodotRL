@@ -39,10 +39,11 @@ var mpc_execution_steps := 3
 var _decision_ticks := 1
 const LOCAL_STEP_CELLS := 2
 var action_mode := "trajectory"
+var graph_observations := false
 
 @export var mpc_prediction_seconds: float = 2.5
-@export var mpc_base_clearance: float = 2.5
-@export var mpc_max_clearance: float = 5.0
+@export var mpc_base_clearance: float = 0.65
+@export var mpc_max_clearance: float = 1.25
 @export var mpc_dynamic_prediction_samples: int = 4
 
 @export var adaptive_horizon_enabled: bool = true
@@ -98,9 +99,10 @@ var last_minimum_clearance: float = INF
 @export var enable_teammate_collision: bool = true
 @export var enable_active_safety_abort: bool = true
 
-@export var critical_obstacle_radius: float = 3.0
-@export var obstacle_danger_radius: float = 7.0
-@export var teammate_danger_radius: float = 6.0
+@export var critical_obstacle_radius: float = 1.5
+@export var critical_teammate_radius: float = 1.0
+@export var obstacle_danger_radius: float = 4.0
+@export var teammate_danger_radius: float = 3.0
 
 @export var enable_nfz_detection: bool = true
 var penalize_nfz_entry_in_simulation := false
@@ -132,9 +134,11 @@ func get_expected_observation_size() -> int:
 		+ 7 * 3
 	)
 
+	if is_instance_valid(grid_manager) and grid_manager.is_route_mission():
+		original_size += 12
 	if action_mode == "trajectory":
 		# Each plan entry is XYZ plus status. Also include heading/busy and six boundary distances.
-		return original_size + (max_tracked_teammates + 1) * mpc_prediction_horizon * 4 + 7 + 12 + 6
+		return original_size + (max_tracked_teammates + 1) * mpc_prediction_horizon * 4 + 7 + 12 + 6 + (max_tracked_teammates if graph_observations else 0)
 
 	var teammate_prediction_size: int = (
 		max_tracked_teammates
@@ -143,6 +147,8 @@ func get_expected_observation_size() -> int:
 	)
 
 	var route_features := 3 * _categorical_action_count() if action_mode == "bounded_routes" else 0
+	if action_mode == "adjacent26":
+		route_features = 27
 	return original_size + teammate_prediction_size + 7 + route_features
 
 
@@ -159,6 +165,7 @@ func get_expected_observation_size() -> int:
 @export var battery_depletion_penalty: float = 15.0
 
 @export var voxel_reward_weight: float = 0.25
+@export var coverage_reward_total: float = -1.0
 @export var patrol_heat_reward_weight: float = 150.0
 @export var patrol_team_gain_reward_weight: float = 200.0
 @export var patrol_drone_gain_reward_weight: float = 450.0
@@ -168,7 +175,10 @@ var _previous_heat_integral := 0.0
 var _previous_team_heat_gain := 0.0
 var _previous_drone_heat_gain := 0.0
 var _previous_revisit_events := 0
-@export var time_step_penalty: float = 0.04
+## Coverage cost per sync tick is coefficient times elapsed ticks.
+@export var coverage_time_coefficient: float = 0.00005
+## Maximum extra reward for completing coverage immediately.
+@export var coverage_speed_bonus: float = 2000.0
 @export var invalid_move_penalty: float = 1.0
 @export var revisit_penalty: float = 0.15
 @export var dangerous_action_penalty: float = 20.0
@@ -202,6 +212,7 @@ var cached_centroids: Array = []
 var _cached_nfz_nodes: Array = []
 
 var actions_taken: int = 0
+var _coverage_elapsed_steps := 0
 var _policy_decisions := 0
 var _busy_policy_actions := 0
 var _rejected_moves := 0
@@ -255,6 +266,18 @@ const ROUTE_DIAGONALS: Array[Vector3i] = [
 	Vector3i(1, 0, 1), Vector3i(1, 0, -1), Vector3i(-1, 0, 1), Vector3i(-1, 0, -1),
 	Vector3i(0, 1, 1), Vector3i(0, 1, -1), Vector3i(0, -1, 1), Vector3i(0, -1, -1),
 ]
+const ADJACENT_CORNERS: Array[Vector3i] = [
+	Vector3i(1, 1, 1), Vector3i(1, 1, -1), Vector3i(1, -1, 1), Vector3i(1, -1, -1),
+	Vector3i(-1, 1, 1), Vector3i(-1, 1, -1), Vector3i(-1, -1, 1), Vector3i(-1, -1, -1),
+]
+
+func _adjacent_offset(index: int) -> Vector3i:
+	if index < DIRECTIONS.size():
+		return DIRECTIONS[index]
+	index -= DIRECTIONS.size()
+	if index < ROUTE_DIAGONALS.size():
+		return ROUTE_DIAGONALS[index]
+	return ADJACENT_CORNERS[index - ROUTE_DIAGONALS.size()]
 
 
 # ============================================================
@@ -404,6 +427,9 @@ func _on_drone_collided(collider: Node) -> void:
 	if not is_instance_valid(collider):
 		return
 
+	if is_instance_valid(swarm_controller) and swarm_controller.has_method("record_collision"):
+		var peer_id: int = collider.drone_id if collider is Drone else -1
+		swarm_controller.record_collision(drone.last_collision_source if "last_collision_source" in drone else "contact", drone.drone_id, peer_id)
 	if collider.is_in_group("drones") or collider is Drone:
 		if not enable_teammate_collision:
 			return
@@ -504,12 +530,12 @@ func _check_imminent_obstacle_danger(drone_pos: Vector3) -> void:
 
 			var clearance: float = obstacle_pos.distance_to(closest)
 
-			if clearance < critical_obstacle_radius:
+			if clearance < critical_obstacle_radius and (flight_vector.dot(drone_pos - obstacle_pos) <= 0.0 or drone_pos.distance_to(obstacle_pos) >= critical_obstacle_radius):
 				should_abort = true
 				break
 
 	# Teammate safety.
-	if not should_abort and enable_teammate_collision:
+	if not should_abort and enable_teammate_collision and adjacent_safety != "enforce":
 		for teammate in _get_teammates():
 			var team_pos: Vector3 = teammate.global_position
 
@@ -524,7 +550,7 @@ func _check_imminent_obstacle_danger(drone_pos: Vector3) -> void:
 
 			var clearance: float = team_pos.distance_to(closest)
 
-			if clearance < critical_obstacle_radius * 0.75:
+			if clearance < critical_teammate_radius and (flight_vector.dot(drone_pos - team_pos) <= 0.0 or drone_pos.distance_to(team_pos) >= critical_teammate_radius):
 				should_abort = true
 				break
 
@@ -582,6 +608,8 @@ func get_action_space() -> Dictionary:
 	}
 
 func _categorical_action_count() -> int:
+	if action_mode == "adjacent26":
+		return 27
 	if action_mode == "bounded_routes":
 		return DIRECTIONS.size() + ROUTE_DIAGONALS.size()
 	return DIRECTIONS.size() if action_mode == "discrete" else 0
@@ -589,7 +617,7 @@ func _categorical_action_count() -> int:
 func configure_actions(mode: String, prediction_horizon: int, execution_steps: int, decision_ticks: int) -> void:
 	_clear_plan()
 	_decision_ticks = maxi(1, decision_ticks)
-	action_mode = mode if mode in ["local_step", "discrete", "bounded_routes"] else "trajectory"
+	action_mode = mode if mode in ["local_step", "discrete", "bounded_routes", "adjacent26"] else "trajectory"
 	if action_mode in ["trajectory", "bounded_routes"]:
 		mpc_prediction_horizon = maxi(1, prediction_horizon)
 		mpc_execution_steps = clampi(execution_steps, 1, mpc_prediction_horizon)
@@ -608,6 +636,31 @@ func is_ready_for_decision() -> bool:
 	return not done and not needs_reset and not executing_mpc_batch and not _navigator_has_target()
 
 
+var adjacent_safety := "legacy"
+var joint_wait := false
+var joint_denials := 0
+var joint_denial_streak := 0
+var joint_max_denial_streak := 0
+
+# Read-only proposal. The normal controller remains responsible for committing it.
+func adjacent_proposal(action) -> Dictionary:
+	var values := _extract_action_values(action)
+	var start: Vector3 = drone.global_position
+	if values.size() != 1 or values[0] != floor(values[0]) or values[0] < 0 or values[0] > 26:
+		return {"valid": false, "start": start}
+	var index := int(values[0])
+	var cell := _get_current_grid_pos()
+	var target := cell + _adjacent_offset(index)
+	if target == cell:
+		return {"valid": true, "hold": true, "start": start}
+	if grid_manager.trace_direct_cells(cell, target, penalize_nfz_entry_in_simulation).is_empty():
+		return {"valid": false, "start": start}
+	var end: Vector3 = grid_manager.grid_to_world(target)
+	var obstacle_margin := _evaluate_dynamic_clearance(start, end, 0, _get_obstacles(), [])
+	var legacy_margin := _evaluate_dynamic_clearance(start, end, 0, _get_obstacles(), _get_teammates())
+	return {"valid": obstacle_margin.y >= 0.0, "hold": false, "start": start,
+		"end": end, "legacy_valid": legacy_margin.y >= 0.0}
+
 func set_action(action) -> void:
 	if done or needs_reset or (is_instance_valid(swarm_controller) and swarm_controller.swarm_failed):
 		return
@@ -625,7 +678,7 @@ func set_action(action) -> void:
 		_busy_policy_actions += 1
 		return
 
-	if not grid_manager.is_patrol():
+	if not grid_manager.is_patrol() and not grid_manager.is_route_mission():
 		# Compare the two ends of this move against the same observed goal,
 		# even if the scan at arrival has already retired that frontier.
 		_decision_origin = drone.global_position
@@ -633,6 +686,11 @@ func set_action(action) -> void:
 		_prev_nearest_obstacle_dist = _current_nearest_obstacle_dist
 		_transit_min_obstacle_dist = INF
 
+	if joint_wait and adjacent_safety == "enforce":
+		joint_denials += 1
+		joint_denial_streak += 1
+		joint_max_denial_streak = maxi(joint_max_denial_streak, joint_denial_streak)
+		return
 	if action_mode == "trajectory":
 		var proposal := _decode_trajectory(action)
 		if proposal.is_empty():
@@ -661,7 +719,9 @@ func set_action(action) -> void:
 			_reject_move()
 			return
 		var cell := _get_current_grid_pos()
-		if action_mode == "bounded_routes":
+		if action_mode == "adjacent26":
+			predicted_points = [cell + _adjacent_offset(index)]
+		elif action_mode == "bounded_routes":
 			predicted_points = _bounded_route(cell, index, mpc_prediction_horizon)
 		else:
 			predicted_points = [_direction_sample(cell, index)]
@@ -783,7 +843,7 @@ func _plan_and_execute_mpc_trajectory(
 	var requested_movement := false
 	var rejection := ""
 	var obstacles := _get_obstacles()
-	var teammates := _get_teammates()
+	var teammates := [] if adjacent_safety == "enforce" and action_mode == "adjacent26" else _get_teammates()
 
 	var rolling := action_mode == "trajectory"
 	var check_count := mpc_execution_steps if rolling else predicted_points.size()
@@ -908,8 +968,12 @@ func _dispatch_next_mpc_waypoint() -> void:
 
 func required_clearance(step_index: int) -> float:
 	var fraction := float(step_index + 1) / maxi(mpc_prediction_horizon, 1)
-	return minf(mpc_base_clearance + fraction * 0.75, mpc_max_clearance)
+	return minf(mpc_base_clearance + fraction * 0.15, mpc_max_clearance)
 
+
+var _clearance_frame := -1
+var _clearance_states: Dictionary = {}
+var _clearance_cache_enabled := false
 
 func _evaluate_dynamic_clearance(
 	drone_start: Vector3,
@@ -935,22 +999,37 @@ func _evaluate_dynamic_clearance(
 
 	var base := required_clearance(trajectory_index)
 	var samples := maxi(1, mpc_dynamic_prediction_samples)
+	var frame := Engine.get_physics_frames()
+	if frame != _clearance_frame or not _clearance_cache_enabled:
+		_clearance_frame = frame
+		_clearance_states.clear()
 	var own_velocity := _get_drone_velocity()
 	for body: Node3D in obstacles + teammates:
-		var velocity := _extract_velocity(body)
+		var id := body.get_instance_id()
+		if not _clearance_states.has(id):
+			_clearance_states[id] = [body.global_position, _extract_velocity(body)]
+		var state: Array = _clearance_states[id]
+		var body_position: Vector3 = state[0]
+		var velocity: Vector3 = state[1]
 		var required := base
 		if teammates.has(body):
-			var towards := drone.global_position.direction_to(body.global_position)
+			var towards := drone.global_position.direction_to(body_position)
 			var closing_speed := towards.dot(own_velocity - velocity)
-			required = minf(base + clampf(closing_speed * 0.15, 0.0, 1.0), mpc_max_clearance)
+			required = minf(base + clampf(closing_speed * 0.03, 0.0, 0.15), mpc_max_clearance)
 		var closest := INF
 		for sample in range(1, samples + 1):
 			var fraction := float(sample) / samples
 			var time := segment_start_time + segment_seconds * fraction
-			var separation := drone_start.lerp(drone_end, fraction) - (body.global_position + velocity * time)
+			var separation := drone_start.lerp(drone_end, fraction) - (body_position + velocity * time)
 			closest = minf(closest, separation.length())
 		minimum.x = minf(minimum.x, closest)
-		minimum.y = minf(minimum.y, (closest - required) / maxf(required, 0.001))
+		var margin := (closest - required) / maxf(required, 0.001)
+		# Allow an already close drone to move away from a stationary hazard.
+		if drone_start.distance_to(body_position) < required and velocity.is_zero_approx():
+			var away := drone_end - drone_start
+			if away.dot(drone_start - body_position) > 0.0:
+				margin = maxf(margin, 0.0)
+		minimum.y = minf(minimum.y, margin)
 	return minimum
 
 
@@ -959,6 +1038,8 @@ func _evaluate_dynamic_clearance(
 # ============================================================
 
 func _direction_sample(cell: Vector3i, direction: int) -> Vector3i:
+	if action_mode == "adjacent26":
+		return cell + _adjacent_offset(direction)
 	if action_mode == "trajectory":
 		return cell + DIRECTIONS[direction]
 	if action_mode == "bounded_routes":
@@ -984,6 +1065,9 @@ func get_obs() -> Dictionary:
 		}
 
 	var pos: Vector3 = drone.global_position
+	# Reuse hazard snapshots across the directional queries in this observation.
+	_clearance_states.clear()
+	_clearance_cache_enabled = true
 	var vel: Vector3 = _get_drone_velocity()
 
 	var grid_limits := Vector3(grid_manager.grid_size) * grid_manager.cell_size
@@ -1177,6 +1261,8 @@ func get_obs() -> Dictionary:
 
 	teammates.sort_custom(
 		func(a: Node3D, b: Node3D) -> bool:
+			if graph_observations and pos.distance_squared_to(a.global_position) == pos.distance_squared_to(b.global_position):
+				return a.drone_id < b.drone_id
 			return (
 				pos.distance_squared_to(a.global_position)
 				< pos.distance_squared_to(b.global_position)
@@ -1294,6 +1380,8 @@ func get_obs() -> Dictionary:
 			obs.append(-1.0)
 		elif grid_manager.is_patrol():
 			obs.append(1.0 - 2.0 * grid_manager.get_live_patrol_heat(target))
+		elif grid_manager.is_route_mission():
+			obs.append(0.0)
 		else:
 			obs.append(-1.0 if grid_manager.visited_cells.has(target) else 1.0)
 
@@ -1369,6 +1457,12 @@ func get_obs() -> Dictionary:
 			target_offset = (navigator.current_target_pos - pos) / (LOCAL_STEP_CELLS * grid_manager.cell_size)
 			target_offset = target_offset.clamp(-Vector3.ONE, Vector3.ONE)
 	obs.append_array([1.0 if busy else 0.0, target_offset.x, target_offset.y, target_offset.z, heading.x, heading.y, heading.z])
+	if grid_manager.is_route_mission():
+		var mission = grid_manager.route_mission
+		var values: Array = mission.observations[drone.drone_id] if mission else [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+		for i in range(12):
+			var scale := max_distance_reference if i < 3 or i >= 9 else (max_velocity_reference if i < 6 else (12.0 if i == 7 else 1.0))
+			obs.append(clampf(float(values[i]) / maxf(scale, 0.001), -1.0, 1.0))
 	if action_mode == "trajectory":
 		# The next free choice starts at the end of the retained commitment.
 		var tip := published_plan[plan_cursor + committed_count - 1] if committed_count else current_grid
@@ -1378,7 +1472,12 @@ func get_obs() -> Dictionary:
 			var interest := 0.0
 			if free:
 				interest = 1.0 - grid_manager.get_live_patrol_heat(neighbor) if grid_manager.is_patrol() else float(not grid_manager.visited_cells.has(neighbor))
+			if grid_manager.is_route_mission():
+				interest = 0.0
 			obs.append_array([1.0 if free else -1.0, interest])
+		if graph_observations:
+			for i in range(max_tracked_teammates):
+				obs.append(1.0 if i < teammates.size() else 0.0)
 		# Crossing the voxel face does not complete the first edge. Keep its
 		# original anchor for both boundary distances and direction tokens.
 		var cursor := _plan_origin if busy and not published_plan.is_empty() else current_grid
@@ -1397,6 +1496,11 @@ func get_obs() -> Dictionary:
 		for index in range(_categorical_action_count()):
 			var offset := Vector3(_direction_sample(current_grid, index) - current_grid) / ROUTE_STRIDE
 			obs.append_array([offset.x, offset.y, offset.z])
+	if action_mode == "adjacent26":
+		for index in range(27):
+			var destination := current_grid + _adjacent_offset(index)
+			var available := index == 6 or not grid_manager.trace_direct_cells(current_grid, destination, penalize_nfz_entry_in_simulation).is_empty()
+			obs.append(1.0 if available else 0.0)
 
 	# Keep the observation shape stable.
 	if obs.size() != expected_size:
@@ -1411,6 +1515,8 @@ func get_obs() -> Dictionary:
 			while obs.size() < expected_size:
 				obs.append(0.0)
 
+	_clearance_cache_enabled = false
+	_clearance_states.clear()
 	return {
 		"obs": obs,
 		"_metrics": _terminal_snapshot
@@ -1491,7 +1597,14 @@ func _calculate_cpa_distance(
 func get_reward() -> float:
 	var cost := _plan_cost
 	_plan_cost = 0.0
+	if is_instance_valid(grid_manager) and grid_manager.mission == "coverage":
+		_coverage_elapsed_steps += 1
+		cost += coverage_time_coefficient * _coverage_elapsed_steps
 	return _mission_reward() - cost
+
+static func coverage_speed_reward(max_bonus: float, elapsed: int, limit: int) -> float:
+	var remaining := clampf(1.0 - float(elapsed) / maxi(1, limit), 0.0, 1.0)
+	return max_bonus * remaining * remaining
 
 
 func _mission_reward() -> float:
@@ -1500,6 +1613,15 @@ func _mission_reward() -> float:
 
 	if grid_manager.is_patrol():
 		return _get_patrol_reward()
+	if grid_manager.is_route_mission():
+		var route_reward := 0.0
+		var mission = grid_manager.route_mission
+		if mission:
+			route_reward = mission.take_credit(drone.drone_id)
+		if _invalid_move_penalized:
+			_invalid_move_penalized = false
+			route_reward -= patrol_invalid_move_penalty
+		return route_reward - _get_failure_penalty()
 
 	# Consume team discoveries on the tick of the scan. Macro PPO discounts
 	# these ticks itself, including time spent in flight or on a rejected move.
@@ -1507,6 +1629,8 @@ func _mission_reward() -> float:
 	var discoveries := maxi(0, current_voxels - previous_discovered_voxels)
 	previous_discovered_voxels = current_voxels
 	var scan_reward := discoveries * voxel_reward_weight
+	if coverage_reward_total >= 0.0:
+		scan_reward = coverage_reward_total * float(discoveries) / maxi(1, grid_manager.total_traversable_cells)
 	var rejected := _invalid_move_penalized
 	_invalid_move_penalized = false
 	if rejected:
@@ -1526,7 +1650,13 @@ func _mission_reward() -> float:
 			swarm_controller.trigger_swarm_failure("Coverage Success [SUCCESS]", actions_taken)
 		done = true
 		needs_reset = true
-		return scan_reward + completion_bonus
+		var limit := maxi(1, max_episode_steps)
+		var scene := get_tree().current_scene
+		if scene and scene.has_node("Sync"):
+			var sync = scene.get_node("Sync")
+			if sync.max_episode_timesteps > 0:
+				limit = sync.max_episode_timesteps
+		return scan_reward + completion_bonus + coverage_speed_reward(coverage_speed_bonus, _coverage_elapsed_steps, limit)
 
 	# Apply movement shaping once, when this action finishes.
 	if rejected or _navigator_has_target() or executing_mpc_batch or not is_instance_valid(drone):
@@ -1550,7 +1680,7 @@ func _mission_reward() -> float:
 	if recent_positions.size() > MAX_RECENT_POSITIONS:
 		recent_positions.pop_front()
 
-	reward = scan_reward - time_step_penalty - revisit_total
+	reward = scan_reward - revisit_total
 
 	if _waypoint_aborted_due_to_hazard:
 		_waypoint_aborted_due_to_hazard = false
@@ -1753,7 +1883,16 @@ func get_done() -> bool:
 		return true
 
 	if is_instance_valid(grid_manager):
-		if not grid_manager.is_patrol() and grid_manager.get_coverage_percentage() >= coverage_threshold:
+		if grid_manager.is_route_mission():
+			var mission = grid_manager.route_mission
+			if mission and (mission.succeeded or mission.failed):
+				if is_instance_valid(swarm_controller) and not swarm_controller.swarm_failed:
+					swarm_controller.trigger_swarm_failure("Mission Success [SUCCESS]" if mission.succeeded else "Mission failure", actions_taken)
+				_snapshot_terminal_stats()
+				done = true
+				needs_reset = true
+				return true
+		elif not grid_manager.is_patrol() and grid_manager.get_coverage_percentage() >= coverage_threshold:
 			_snapshot_terminal_stats()
 			done = true
 			needs_reset = true
@@ -1776,8 +1915,10 @@ func _snapshot_terminal_stats() -> void:
 	):
 		reason = str(swarm_controller.get("last_failure_reason"))
 
-	var success: bool = is_instance_valid(grid_manager) and not grid_manager.is_patrol() and coverage >= coverage_threshold and (reason.is_empty() or reason == "Coverage Success [SUCCESS]")
+	var success: bool = is_instance_valid(grid_manager) and not grid_manager.is_patrol() and not grid_manager.is_route_mission() and coverage >= coverage_threshold and (reason.is_empty() or reason == "Coverage Success [SUCCESS]")
 
+	if is_instance_valid(grid_manager) and grid_manager.is_route_mission() and grid_manager.route_mission:
+		success = grid_manager.route_mission.succeeded and reason == "Mission Success [SUCCESS]"
 	var swarm_obs: bool = hit_obstacle or ("Obstacle" in reason)
 	var swarm_team: bool = hit_teammate or ("Teammate" in reason)
 	var swarm_battery: bool = battery_depleted or ("Battery" in reason)
@@ -1794,7 +1935,24 @@ func _snapshot_terminal_stats() -> void:
 
 func get_terminal_info() -> Dictionary:
 	_snapshot_terminal_stats()
+	var route_metrics: Dictionary = {}
+	if grid_manager.is_route_mission() and grid_manager.route_mission:
+		route_metrics = grid_manager.route_mission.metrics(swarm_controller.drones.size())
 	return {
+		"drone_id": drone.drone_id,
+		"collision_event": swarm_controller.collision_event.duplicate(true) if is_instance_valid(swarm_controller) else {},
+		"drone_distance": navigator.episode_distance if is_instance_valid(navigator) else 0.0,
+		"contact_fraction": route_metrics.get("contact_fraction", 0.0),
+		"distance_error": route_metrics.get("distance_error", 0.0),
+		"longest_loss": route_metrics.get("longest_loss", 0.0),
+		"reacquisition_seconds": route_metrics.get("reacquisition_seconds", 0.0),
+		"formation_rms": route_metrics.get("formation_rms", 0.0),
+		"formation_worst": route_metrics.get("formation_worst", 0.0),
+		"formation_time": route_metrics.get("formation_time", 0.0),
+		"minimum_separation": route_metrics.get("minimum_separation") if grid_manager.is_route_mission() else (
+			swarm_controller.minimum_swept_separation if is_instance_valid(swarm_controller) and is_finite(swarm_controller.minimum_swept_separation) else null),
+		"layout_hash": swarm_controller.layout_hash,
+		"start_state_hash": swarm_controller.start_state_hash,
 		"termination_reason": swarm_controller.last_failure_reason if is_instance_valid(swarm_controller) else "",
 		"coverage_pct": _terminal_snapshot[0],
 		"is_success": _terminal_snapshot[1] > 0.0,
@@ -1813,6 +1971,9 @@ func get_terminal_info() -> Dictionary:
 		"busy_action_pct": 100.0 * _busy_policy_actions / maxi(1, _policy_decisions),
 		"policy_decisions": _policy_decisions,
 		"busy_actions": _busy_policy_actions,
+		"joint_denials": joint_denials,
+		"joint_denial_streak": joint_denial_streak,
+		"joint_max_denial_streak": joint_max_denial_streak,
 		"started_moves": _started_moves,
 		"hold_actions": _hold_actions,
 		"hold_action_pct": 100.0 * _hold_actions / maxi(1, _policy_decisions),
@@ -1826,7 +1987,26 @@ func get_terminal_info() -> Dictionary:
 func get_run_settings() -> Dictionary:
 	var scene := get_tree().current_scene
 	var sync := scene.get_node("Sync")
+	var schema := ("graph_trajectory_v1" if graph_observations else "rolling_trajectory_v1") if action_mode == "trajectory" else "navigation_v1"
+	if action_mode == "adjacent26":
+		schema = "adjacent26_v1"
+	schema += "_clearance_v3"
+	if grid_manager.is_route_mission():
+		schema = grid_manager.mission + "_" + schema
 	return {
+		"observation_schema": schema,
+		"adjacent_safety": adjacent_safety,
+		"adjacent_geometry_version": "adjacent_joint_boxes_v1" if adjacent_safety != "legacy" else "legacy",
+		"mission_parameters": grid_manager.route_mission.settings() if grid_manager.route_mission else {},
+		"mission_seed": grid_manager.mission_seed,
+		"observation_distance_scale": max_distance_reference,
+		"peer_capacity": max_tracked_teammates,
+		"graph_observations": graph_observations,
+		"peer_state_offset": 8 + max_tracked_frontiers * 3 + max_tracked_nfz * 3 + max_tracked_obstacles * 8,
+		"peer_plan_offset": 8 + max_tracked_frontiers * 3 + max_tracked_nfz * 3 + max_tracked_obstacles * 8 + max_tracked_teammates * 8 + 21,
+		"agent_count": scene.get_node("Swarm Controller").drones.size(),
+		"layout_seed_schema": "isolated_nfz_v2",
+		"spawn_valid": swarm_controller.spawn_valid,
 		"godot_version": Engine.get_version_info()["string"],
 		"mission": grid_manager.mission,
 		"sensor_shape": grid_manager.effective_sensor_shape(),
@@ -1853,6 +2033,10 @@ func get_run_settings() -> Dictionary:
 		"cell_size": grid_manager.cell_size,
 		"coverage_threshold": coverage_threshold,
 		"voxel_reward_weight": voxel_reward_weight,
+		"coverage_reward_total": coverage_reward_total,
+		"completion_bonus": completion_bonus,
+		"coverage_time_coefficient": coverage_time_coefficient,
+		"coverage_speed_bonus": coverage_speed_bonus,
 		"battery_seconds": drone.max_battery,
 		"flight_speed": navigator.flight_speed,
 		"scenario": sync.args.get("scenario", "standard"),
@@ -1869,7 +2053,7 @@ func get_run_settings() -> Dictionary:
 		"trajectory_plan_cost_weight": trajectory_plan_cost_weight,
 		"trajectory_encoding": "adjacent_gru_v1" if action_mode == "trajectory" else "",
 		"local_step_cells": LOCAL_STEP_CELLS if action_mode == "local_step" else 0,
-		"discrete_step_cells": grid_manager.octree_step_size if action_mode == "discrete" else 0,
+		"discrete_step_cells": 1 if action_mode == "adjacent26" else (grid_manager.octree_step_size if action_mode == "discrete" else 0),
 		"obstacles": obstacle_spawner.spawn_count,
 		"no_fly_zones": nfz_manager.num_zones,
 		"trajectory_waypoints": mpc_prediction_horizon,
@@ -1882,6 +2066,8 @@ func get_run_settings() -> Dictionary:
 # ============================================================
 
 func reset() -> void:
+	_clearance_frame = -1
+	_clearance_states.clear()
 	super.reset()
 
 	needs_reset = false
@@ -1896,6 +2082,11 @@ func reset() -> void:
 	_waypoint_aborted_due_to_hazard = false
 
 	actions_taken = 0
+	_coverage_elapsed_steps = 0
+	joint_wait = false
+	joint_denials = 0
+	joint_denial_streak = 0
+	joint_max_denial_streak = 0
 	_policy_decisions = 0
 	_busy_policy_actions = 0
 	_rejected_moves = 0

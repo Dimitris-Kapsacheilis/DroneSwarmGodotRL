@@ -1,4 +1,7 @@
 import pickle
+import hashlib
+import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import sleep
@@ -6,9 +9,33 @@ from zipfile import ZipFile
 
 from stable_baselines3.common.callbacks import CheckpointCallback
 from stable_baselines3.common.vec_env import VecNormalize
+from contracts import sha256_file
 
 
 NORMALIZATION_ENTRY = "vec_normalize.pkl"
+
+
+def checkpoint_identity(path):
+    with ZipFile(path) as archive:
+        normalization = (hashlib.sha256(archive.read(NORMALIZATION_ENTRY)).hexdigest()
+                         if NORMALIZATION_ENTRY in archive.namelist() else None)
+    return {"sha256": sha256_file(path), "normalization_sha256": normalization}
+
+
+def index_checkpoint(model, path):
+    index = getattr(model, "_run_checkpoint_index", None)
+    if not index:
+        return
+    index = Path(index)
+    entries = json.loads(index.read_text(encoding="utf-8")) if index.exists() else {"version": 1, "checkpoints": []}
+    entries["checkpoints"] = [entry for entry in entries["checkpoints"] if entry["path"] != str(path.resolve())]
+    entries["checkpoints"].append({
+        "path": str(path.resolve()), **checkpoint_identity(path),
+        "decisions": int(model.num_timesteps), "ppo_update_counter": int(getattr(model, "_n_updates", 0)),
+    })
+    staged = index.with_suffix(".tmp")
+    staged.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
+    os.replace(staged, index)
 
 
 def save_model_atomically(model, path):
@@ -23,11 +50,14 @@ def save_model_atomically(model, path):
         for delay in (0.05, 0.1, 0.2, 0.4):
             try:
                 staged.replace(path)
-                return path
             except PermissionError:
                 sleep(delay)
+                continue
+            index_checkpoint(model, path)
+            return path
         fallback = path.with_stem(f"{path.stem}_{model.num_timesteps}_steps")
         staged.replace(fallback)
+        index_checkpoint(model, fallback)
         print(f"Could not replace {path.name}. Kept the new snapshot at {fallback.resolve()}")
         return fallback
 

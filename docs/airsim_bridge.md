@@ -129,3 +129,11 @@ For multiple maps, repeat `--octomap-topic` with a distinct ID for each world-al
 For a synthetic ROS check, start the bridge with `--octomap-topic 0=/godot_bridge_test_map`. In another sourced Ubuntu terminal run `publish_test_map.py --topic /godot_bridge_test_map` with the same venv. The Godot test scene should show one occupied and one free voxel. To test the Godot side without AirSim or ROS, start the server with `--mock`; the HUD identifies mock mode.
 
 AirSim reference: [runtime vehicle creation](https://microsoft.github.io/AirSim/multi_vehicle/) and [ExternalPhysicsEngine settings](https://microsoft.github.io/AirSim/settings/).
+
+## Optional trace context
+
+The v2 mirror advertises `episode_context_v1` during the handshake. The main swarm then sends its episode, physics tick, simulated seconds and layout hash. Older clients can continue sending v2 packets without context. The server rejects stale or inconsistent context within a connection.
+
+Use `--trace-jsonl PATH` on the bridge to record received mirror packets and acknowledgment sequence numbers. Use `--trace` with `training/evaluate.py` to record policy observations, outputs, measured displacement and the next busy/target observation in the evaluation directory.
+
+Godot retains movement and scoring authority. Mock traces exercise the protocol only. Independent AirSim dynamics, live drift and timing parity remain unverified.

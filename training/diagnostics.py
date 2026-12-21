@@ -11,15 +11,22 @@ ACTION_COUNTS = (
     "policy_decisions", "started_moves", "hold_actions", "busy_actions",
     "rejected_moves", "static_rejections", "dynamic_rejections", "safety_aborts",
 )
+ROUTE_METRICS = ("contact_fraction", "distance_error", "longest_loss", "reacquisition_seconds",
+                 "formation_rms", "formation_worst", "formation_time", "minimum_separation")
 EPISODE_STATE = (
     "episode_timesteps", "simulated_seconds",
     "coverage_pct", "patrol_heat_score", "patrol_heat_pct", "patrol_mean_heat_pct", "patrol_mean_cold_pct",
     "patrol_team_heat_gain", "patrol_revisit_events", "patrol_revisited_pct",
 )
+JOINT_WORLD_METRICS = (
+    "joint_raw_conflicts", "joint_predicted_boxes", "joint_proposed_denials",
+    "joint_selected_moves", "joint_valid_requests", "joint_infeasible",
+    "joint_deadlocks", "joint_differences", "joint_minimum_distance",
+)
 EPISODE_FIELDS = (
     "agent_transitions", "world", "episode", "scenario", "mission", "action_mode",
     "termination_reason", "mean_drone_return", *EPISODE_STATE,
-    *ACTION_COUNTS, "patrol_drone_heat_gains",
+    *ACTION_COUNTS, *JOINT_WORLD_METRICS, "joint_denials_by_drone", "collision_event", "patrol_drone_heat_gains", "mean_drone_distance", "drone_distances", *ROUTE_METRICS, "layout_hash", "start_state_hash",
 )
 
 
@@ -63,8 +70,16 @@ class TrainingDiagnostics(BaseCallback):
             mean_drone_return=mean(info["episode"]["r"] for info in group),
         )
         row.update({key: first.get(key, 0) for key in EPISODE_STATE})
+        row.update({key: first.get(key, 0) for key in ROUTE_METRICS})
+        row.update({key: first.get(key, "") for key in ("layout_hash", "start_state_hash")})
         row.update({key: sum(info.get(key, 0) for info in group) for key in ACTION_COUNTS})
+        row.update({key: first.get(key) for key in JOINT_WORLD_METRICS})
+        row["joint_denials_by_drone"] = json.dumps([info.get("joint_denials", 0) for info in group])
+        row["collision_event"] = json.dumps(first.get("collision_event", {}))
         gains = [info.get("patrol_drone_heat_gain", 0) for info in group]
+        distances = [info.get("drone_distance", 0) for info in group]
+        row["mean_drone_distance"] = mean(distances)
+        row["drone_distances"] = json.dumps(distances)
         row["patrol_drone_heat_gains"] = json.dumps(gains)
         with self.path.open("a", encoding="utf-8", newline="") as handle:
             csv.DictWriter(handle, fieldnames=EPISODE_FIELDS).writerow(row)
@@ -83,8 +98,14 @@ class TrainingDiagnostics(BaseCallback):
                     f"revisited {row['patrol_revisited_pct']:.2f}% ({row['patrol_revisit_events']} events)",
                     f"heat added {row['patrol_team_heat_gain']:.1f} (by drone: {', '.join(f'{gain:.1f}' for gain in gains)})",
                 ])
+            if row["mission"] == "following":
+                parts.append(f"contact {row['contact_fraction']:.1%}, longest loss {row['longest_loss']:.2f}s")
+            elif row["mission"] == "formation":
+                parts.append(f"slot RMS {row['formation_rms']:.2f}, time in shape {row['formation_time']:.2f}s")
+            else:
+                parts.append(f"coverage {row['coverage_pct']:.2f}%")
             parts.extend([
-                f"coverage {row['coverage_pct']:.2f}%",
+                f"distance avg {row['mean_drone_distance']:.1f} (by drone: {', '.join(f'{d:.1f}' for d in distances)})",
                 f"decisions {row['policy_decisions']}: {row['started_moves']} started, "
                 f"{row['busy_actions']} busy, {row['hold_actions']} hold",
                 f"rejections {row['rejected_moves']} ({row['static_rejections']} static, "
@@ -93,6 +114,13 @@ class TrainingDiagnostics(BaseCallback):
             self.logger.log(" | ".join(parts))
 
     def _on_rollout_end(self):
+        distances = [ep for ep in self.model.ep_info_buffer if "drone_distance" in ep]
+        if distances:
+            print(f"[Rollout] Avg distance covered: {mean(ep['drone_distance'] for ep in distances):.2f}", flush=True)
+            for drone_id in sorted({int(ep["drone_id"]) for ep in distances if "drone_id" in ep}):
+                values = [ep["drone_distance"] for ep in distances if ep.get("drone_id") == drone_id]
+                self.logger.record(f"rollout/drone_{drone_id}_distance", mean(values))
+            self.logger.record("rollout/avg_distance_covered", mean(ep["drone_distance"] for ep in distances))
         coverage = [episode["coverage_pct"] for episode in self.model.ep_info_buffer if "coverage_pct" in episode]
         if coverage:
             print(f"[Rollout] Recent completed episode coverage: {float(np.mean(coverage)):.2f}%", flush=True)
@@ -126,7 +154,10 @@ class TrainingDiagnostics(BaseCallback):
                 fresh = actions[..., :committed][free[..., :committed]]
                 self._log_directions("commit", fresh, count)
                 actions = actions[free]
-            self._log_directions("discrete", actions, count)
+            adjacent = self.worlds[0].get("action_mode") == "adjacent26"
+            self._log_directions("adjacent" if adjacent else "discrete", actions, count)
+            if adjacent and actions.size:
+                self.logger.record("actions/adjacent_hold_pct", 100.0 * float((actions == 6).mean()))
 
     def _log_directions(self, label, actions, count):
         if actions.size:

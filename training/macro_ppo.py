@@ -52,6 +52,13 @@ class DecisionBuffer(DictRolloutBuffer):
 
 
 class MacroPPO(PPO):
+    MAX_DRAIN_TICKS = 256
+
+    def _setup_learn(self, total_timesteps, callback=None, reset_num_timesteps=True, tb_log_name="run",
+                     progress_bar=False):
+        if reset_num_timesteps or self._last_obs is None:
+            self._macro_ready = None
+        return super()._setup_learn(total_timesteps, callback, reset_num_timesteps, tb_log_name, progress_bar)
     def _update_current_progress_remaining(self, num_timesteps, total_timesteps):
         # Schedule the update at the start of its decision batch. A short run
         # can otherwise spend its only update at zero learning rate.
@@ -78,27 +85,34 @@ class MacroPPO(PPO):
         callback.on_rollout_start()
         count = env.num_envs
         target = max(2, min(n_rollout_steps * count, self._total_timesteps - self.num_timesteps))
-        ready = np.ones(count, dtype=bool)
+        previous_ready = getattr(self, "_macro_ready", None)
+        ready = np.ones(count, dtype=bool) if previous_ready is None else previous_ready.copy()
         pending = [None] * count
         episode = [[] for _ in range(count)]
         trajectories = []
         collected = sync_ticks = 0
+        active = np.ones(count, dtype=bool)
+        drain_ticks = 0
 
         while True:
             actions = self._choose_actions(ready, pending)
+            # Finished streams still need actions for the live simulation.
+            # Those actions belong to the drain period and are not training samples.
+            for index in np.flatnonzero(~active):
+                pending[index] = None
             self._last_obs, rewards, dones, infos = env.step(actions)
             sync_ticks += 1
             if any("decision_ready" not in info for info in infos):
                 raise RuntimeError("Godot did not send decision readiness. Enable macro actions in a current build.")
             ready = np.array([info["decision_ready"] for info in infos], dtype=bool)
-            if dones.any() != dones.all():
-                raise RuntimeError("Macro PPO requires one shared world with simultaneous episode resets.")
-
+            completed = ready | dones
             for index, sample in enumerate(pending):
-                if sample is None:
-                    raise RuntimeError(f"Drone {index} has no action to credit on this sync tick.")
+                # A stream may still be executing an action from the previous
+                # rollout's drain period. Wait for its next decision boundary.
+                if not active[index] or sample is None:
+                    continue
                 sample.tick(rewards[index], self.gamma)
-                if ready[index] or dones[index]:
+                if completed[index]:
                     episode[index].append(sample)
                     pending[index] = None
                     collected += 1
@@ -108,17 +122,34 @@ class MacroPPO(PPO):
             if not callback.on_step():
                 return False
             self._update_info_buffer(infos, dones)
-            if dones.all():
-                trajectories.extend(zip(episode, self._terminal_values(infos)))
-                if collected >= target:
+            if dones.any():
+                terminal_values = self._terminal_values(infos)
+                for index in np.flatnonzero(dones):
+                    if episode[index]:
+                        trajectories.append((episode[index], terminal_values[index]))
+                    episode[index] = []
+                ready[dones] = True
+            if collected >= target:
+                # Each stream closes at its own next decision boundary.
+                values = self._bootstrap_values(self._last_obs)
+                for index in np.flatnonzero(active & completed):
+                    if episode[index]:
+                        trajectories.append((episode[index], values[index]))
+                    episode[index] = []
+                    active[index] = False
+                drain_ticks += 1
+                if active.any() and drain_ticks >= self.MAX_DRAIN_TICKS:
+                    # Discard an unfinished action and bootstrap at its start.
+                    # Its partial reward must never be treated as a full action.
+                    for index in np.flatnonzero(active):
+                        if episode[index] and pending[index] is not None:
+                            trajectories.append((episode[index], pending[index].value))
+                        episode[index] = []
+                        pending[index] = None
+                        active[index] = False
+                if not active.any():
+                    self._macro_ready = ready.copy()
                     break
-                episode = [[] for _ in range(count)]
-                ready.fill(True)
-            elif collected >= target and ready.all():
-                # All actions have finished under the collecting policy. The
-                # next rollout can start here without a reset or stale actions.
-                trajectories.extend(zip(episode, self._bootstrap_values(self._last_obs)))
-                break
 
         rollout_buffer = self._load_decisions(trajectories)
         durations = [item.ticks for trajectory, _ in trajectories for item in trajectory]
@@ -127,6 +158,7 @@ class MacroPPO(PPO):
         self.logger.record("macro/mean_duration_ticks", float(np.mean(durations)))
         self.logger.record("macro/max_duration_ticks", max(durations))
         self.logger.record("macro/skipped_busy_samples", count * sync_ticks - collected)
+        self.logger.record("macro/drain_ticks", drain_ticks)
         callback.update_locals(locals())
         callback.on_rollout_end()
         return True

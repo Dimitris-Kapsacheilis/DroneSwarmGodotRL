@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "status": "draft",
+  "mission": "following",
+  "scenarios": [
+    "standard",
+    "open",
+    "cluttered",
+    "forest"
+  ],
+  "selection_seeds": [
+    101,
+    202,
+    303,
+    404,
+    505
+  ],
+  "final_seeds": [
+    6101,
+    6102,
+    6103,
+    6104,
+    6105,
+    6106,
+    6107,
+    6108,
+    6109,
+    6110
+  ],
+  "episodes": 1,
+  "max_episode_timesteps": 1920,
+  "action_repeat": 1,
+  "action_mode": "trajectory",
+  "macro_actions": true,
+  "mpc_prediction_horizon": 20,
+  "mpc_execution_steps": 3,
+  "speedup": 4,
+  "nfz_training": "penalize",
+  "inference": "deterministic",
+  "selected_checkpoint_sha256": null,
+  "final_seed_history_reviewed": false
+}

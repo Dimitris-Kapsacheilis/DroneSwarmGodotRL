@@ -1,5 +1,13 @@
 extends SceneTree
 
+class CollisionFixture extends Node:
+	var swarm: Node
+	var ticks := 0
+	func _physics_process(_delta: float) -> void:
+		ticks += 1
+		if ticks % 3 == 0:
+			swarm.drones[1].global_position = swarm.drones[0].global_position
+
 func _initialize() -> void:
 	_load_swarm.call_deferred()
 
@@ -40,6 +48,11 @@ func _load_swarm() -> void:
 	)
 	root.add_child(scene)
 	current_scene = scene
+	if "--collision-fixture" in flags:
+		var fixture := CollisionFixture.new()
+		fixture.swarm = swarm
+		fixture.process_physics_priority = 80
+		scene.add_child(fixture)
 
 func _check_patrol_sensor() -> void:
 	var grid := GridManager.new()

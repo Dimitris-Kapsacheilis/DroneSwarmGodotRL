@@ -215,8 +215,7 @@ def check_local_step(args):
             if dones.all():
                 assert all(info["battery_depleted"] and not info["TimeLimit.truncated"] for info in infos)
                 assert all(info["terminal_observation"]["obs"][7] > 0.9 for info in infos[1:])
-                assert np.all(rewards < 0)
-                np.testing.assert_allclose(rewards, rewards[0], atol=1e-6)
+                assert rewards[0] < -1 and np.all(rewards[1:] > -1)
                 break
         else:
             raise AssertionError("Expected a shared failure after one drone exhausted its battery")
@@ -278,6 +277,61 @@ def check_bounded_routes(args):
         assert infos[0]["started_moves"] == 1 and infos[0]["rejected_moves"] == 0
 
 
+def check_adjacent26(args):
+    adjacent = copy(args)
+    adjacent.mission = "patrol"
+    adjacent.scenario = "open"
+    adjacent.action_mode = "adjacent26"
+    adjacent.action_repeat = 1
+    adjacent.max_episode_timesteps = 4
+    script = ("--script", "res://training/tests/short_episode.gd", "--local-step-fixture")
+    with open_environment(adjacent, script) as env:
+        np.testing.assert_array_equal(env.action_space.nvec, [27])
+        start = env.reset()["obs"]
+        assert start.shape == (3, 138) and np.isfinite(start).all()
+        assert start[0, -27] == 1 and start[0, -26] == 0 and start[0, -21] == 1
+        hold = np.full((3, 1), 6, dtype=np.int64)
+        action = hold.copy()
+        action[0, 0] = 1  # Outside the grid.
+        rejected, _, dones, _ = env.step(action)
+        assert not dones.any()
+        np.testing.assert_allclose(rejected["obs"][0, :3], start[0, :3], atol=1e-6)
+        action[0, 0] = 0  # One voxel along +X.
+        moved, _, dones, _ = env.step(action)
+        assert not dones.any()
+        np.testing.assert_allclose(moved["obs"][0, :3] - start[0, :3], [1 / 30, 0, 0], atol=1e-6)
+        for _ in range(3):
+            _, _, dones, infos = env.step(hold)
+            if dones.all():
+                break
+        assert dones.all() and infos[0]["static_rejections"] == 1
+        assert infos[0]["started_moves"] == 1 and infos[1]["hold_actions"] > 0
+
+
+def check_collision_reset(args):
+    collision = copy(args)
+    collision.action_mode = "adjacent26"
+    collision.scenario = "open"
+    collision.mission = "patrol"
+    collision.max_episode_timesteps = 20
+    script = ("--script", "res://training/tests/short_episode.gd", "--local-step-fixture", "--collision-fixture")
+    with open_environment(collision, script) as env:
+        env.reset()
+        terminals = 0
+        for _ in range(12):
+            obs, _, dones, infos = env.step(np.full((3, 1), 6, dtype=np.int64))
+            if dones.any():
+                assert dones.all()
+                assert all("Teammate Collision" in info["termination_reason"] for info in infos)
+                assert infos[0]["hit_teammate"] and infos[1]["hit_teammate"]
+                assert not infos[0]["TimeLimit.truncated"]
+                assert not np.array_equal(obs["obs"][0, :3], obs["obs"][1, :3])
+                terminals += 1
+                if terminals == 2:
+                    return
+        raise AssertionError("Expected two collision terminals and automatic resets")
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     torch.manual_seed(1)
@@ -293,4 +347,6 @@ if __name__ == "__main__":
     check_local_step(args)
     check_discrete_step(args)
     check_bounded_routes(args)
+    check_adjacent26(args)
+    check_collision_reset(args)
     print("Passed seeded resets, heat and motion feedback, continuous/discrete moves, rolling trajectories, bounded routes, shared failure, and time limits.")

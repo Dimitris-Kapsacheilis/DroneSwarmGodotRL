@@ -222,9 +222,12 @@ swarm_controller = NodePath("../../../../Swarm Controller")
 
 [node name="HUD" type="Control" parent="CanvasLayer"]
 layout_mode = 3
-anchors_preset = 0
-offset_right = 40.0
-offset_bottom = 40.0
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
 script = ExtResource("13_ihgyo")
 
 [node name="MissionStats" type="VBoxContainer" parent="CanvasLayer/HUD"]
@@ -272,7 +275,8 @@ offset_left = 10.0
 offset_top = 300.0
 offset_right = 146.0
 offset_bottom = 343.0
-scale = Vector2(2, 2)
+offset_right = 210.0
+mouse_filter = 2
 
 [node name="SpeedLabel" type="Label" parent="CanvasLayer/HUD/DroneSpeed"]
 layout_mode = 2
@@ -284,16 +288,17 @@ value = 100.0
 
 [node name="TrailToggles" type="VBoxContainer" parent="CanvasLayer/HUD"]
 layout_mode = 0
-offset_top = 400.0
-offset_right = 40.0
-offset_bottom = 440.0
-scale = Vector2(2, 2)
+offset_left = 10.0
+offset_top = 365.0
+offset_right = 210.0
+mouse_filter = 2
 
 [node name="ViewLayoutOption" type="OptionButton" parent="CanvasLayer/HUD"]
 layout_mode = 0
-offset_top = 200.0
-offset_right = 32.0
-offset_bottom = 220.0
+offset_left = 10.0
+offset_top = 165.0
+offset_right = 260.0
+offset_bottom = 205.0
 
 [node name="TrajectoryCoordinator" type="Node" parent="."]
 script = ExtResource("21_b4kwt")

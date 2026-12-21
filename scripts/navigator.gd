@@ -21,6 +21,7 @@ var actions_taken: int = 0
 
 var velocity: Vector3 = Vector3.ZERO
 var last_position: Vector3 = Vector3.ZERO
+var episode_distance := 0.0
 
 var last_plan_rejected: bool = false
 var sensor_heading := Vector3.FORWARD
@@ -155,7 +156,9 @@ func _fly_along_path(delta: float) -> void:
 		set_sensor_heading(direction)
 	# move_toward clamps to the center on the final tick. A fixed world-space
 	# tolerance could finish on the wrong side of a voxel face.
-	drone.global_position = drone.global_position.move_toward(target, maxf(0.0, flight_speed * delta))
+	var before := drone.global_position
+	drone.global_position = before.move_toward(target, maxf(0.0, flight_speed * delta))
+	episode_distance += before.distance_to(drone.global_position)
 	if drone.global_position != target:
 		return
 
@@ -195,6 +198,7 @@ func set_sensor_heading(direction: Vector3) -> void:
 
 
 func reset_rl_stats() -> void:
+	episode_distance = 0.0
 	set_sensor_heading(Vector3.FORWARD)
 	cancel_current_target()
 	actions_taken = 0

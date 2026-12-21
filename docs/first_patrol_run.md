@@ -1,5 +1,7 @@
 # First Patrol Run
 
+For matched checkpoint selection and held-out evaluation, see the [benchmark protocol](benchmark_protocol.md). The provided manifests remain drafts until the final seed history is reviewed.
+
 Run these commands from the repository root in PowerShell. Open the project once in Godot 4.3 to import assets and leave AirSim disabled.
 
 ## 1. Set Up

@@ -40,11 +40,17 @@ It uses the project venv and `Documents\godot.exe`, and launches the standard pa
 
 Team patrol defaults to `-HeatDecaySeconds 300 -EpisodeTicks 5400` (90 simulated seconds at repeat 1) and `-Gamma 0.997` per sync tick. Use `-HeatRewardWeight`, `-TeamGainRewardWeight`, `-DroneGainRewardWeight` and `-RevisitRewardWeight` to tune the reward components. Set both gain weights and the revisit weight to zero to isolate maintained heat. With `-ResumeFrom`, the launcher uses `-ResumeLearningRate 0.00005` by default, preserves the saved decision count and weights, and starts the new run's rolling episode statistics from scratch.
 
-Launched trajectory training automatically selects Macro PPO. In other modes add `--macro_actions` to use the custom collector in `training/macro_ppo.py` with the usual SB3 PPO optimizer. It supports one launched Godot world with shared episodes and a positive episode cap. Train a fresh checkpoint or resume one from the same collector. Existing tick-based runs remain unchanged.
+Launched trajectory training automatically selects Macro PPO. In other modes add `--macro_actions` to use the custom collector in `training/macro_ppo.py` with the usual SB3 PPO optimizer. Each world needs shared episodes and a positive episode cap. Train a fresh checkpoint or resume one from the same collector.
+
+Use `--n_parallel 4` with `--godot_path` or `--env_path` to launch four independent worlds. Each uses the next port and seed starting at `--port` and `--seed`. The collector batches ready drones across worlds and handles their episode endings independently. Start with two worlds and compare decisions per second before increasing the count.
+
+```powershell
+& $python training\train_sb3.py --godot_path $godot --mission coverage --scenario forest --action_mode adjacent26 --macro_actions --n_parallel 2 --device cpu --timesteps 500000
+```
 
 The policy samples only for idle drones. A hold or rejected move lasts one sync tick. A started move lasts until that drone is ready again or a shared reset ends it. Each accepted trajectory decision moves one voxel. Other batch modes run the full execution batch per action. Rewards accumulate as `r0 + gamma*r1 + ...`. Continuation and GAE use `gamma^duration` and `(gamma*lambda)^duration` respectively, with both constants defined per sync tick.
 
-Macro PPO targets `n_steps × drone count` completed decisions per rollout, capped by the remaining training budget. It waits until all drones are ready or the episode ends before updating. At a mid-episode boundary the critic values the next observation for each drone, and collection resumes from that same state. At a time limit it uses each drone's final observation before reset. Failures and mission completion have zero continuation value. Advantages stop at each boundary, and the bootstrap affects training targets only. Episode CSV files record raw simulator rewards.
+Macro PPO targets `n_steps × total drone count` completed decisions per rollout, capped by the remaining training budget. It waits until all drones are ready before updating. At a mid-episode boundary the critic values the next observation for each drone, and collection resumes from that same state. At a time limit it uses each drone's final observation before reset. Failures and mission completion have zero continuation value. Advantages stop at each boundary, and the bootstrap affects training targets only. Episode CSV files record raw simulator rewards.
 
 The learning rate uses the decision count at the start of the rollout. This keeps a single scheduled update from running at zero learning rate. If the last minibatch would contain one sample, the collector adjusts the batch size to keep advantage normalization active. Macro mode uses raw rewards and keeps the observation normalization selected by the preset outside trajectory mode.
 
@@ -76,6 +82,8 @@ Set both counts on the swarm scene root for editor runs. Training and evaluation
 
 ## Verify A Checkpoint
 
+New runs include `contract.json` and `checkpoint_index.json`. Use the [benchmark protocol](benchmark_protocol.md) for matched trials and checkpoint selection. Older unversioned checkpoints require `-LegacyContract` for replay.
+
 Paste these commands from any PowerShell directory. Replace the run name with the folder name printed when training started:
 
 ```powershell
@@ -97,3 +105,15 @@ For a stronger result, use separate seed lists for checkpoint selection and fina
 - In the editor, choose **GridManager → Mission** and **Sync → Max Episode Timesteps** on the swarm scene. Leave **Use AirSim Bridge** off on the launch scene, start the trainer with both executable flags omitted, then press Play.
 - For parallel worlds, export a fresh build and use `--env_path` with `--n_parallel`. Keep the executable and PCK together. Use a path without spaces for exported builds launched through the Godot RL Python wrapper.
 - For a regression check, run `python training/check_env.py --godot_path PATH_TO_GODOT`. It checks coverage accounting, patrol sensor geometry, decay, reheating, and reset behavior.
+# Coverage timing rewards
+
+Forest coverage training defaults to a time cost of `0.00005 × elapsed sync ticks` on each tick, including movement and waiting. On success each drone receives the existing completion bonus plus `2000 × max(0, 1 − elapsed / limit)²`. The limit is the configured maximum episode timesteps. The quadratic cost accumulates to `−0.00005 × T × (T+1) / 2` after T ticks. These rewards apply to coverage only.
+
+Override the defaults with `Start-ForestCoverage.ps1 -CoverageTimeCoefficient 0.00005 -CoverageSpeedBonus 2000`. Set either value to zero to disable that component. Existing runs retain their original training behavior until restarted.
+
+Macro PPO closes each drone's rollout at its own decision boundary. After reaching the rollout target it waits up to 256 sync ticks for pending actions, discarding unfinished actions at the cap and bootstrapping from their starting values. Actions taken by already-closed streams during the drain are excluded from training.
+
+
+### Adjacent26 safety
+
+Use `-AdjacentSafety shadow` on `Start-ForestCoverage.ps1` to observe joint conflicts. Use `-AdjacentSafety enforce` to change execution dynamics. Resume requires the same safety mode as the checkpoint. For frozen cross-mode evaluation use `Test-ForestCoverage.ps1 -AdjacentSafety enforce` with an explicit run and checkpoint. The Python evaluator also supports `--joint_trace_limit` and `--policy_seed`. See the [benchmark protocol](benchmark_protocol.md#adjacent26-coverage-diagnostics).

@@ -13,6 +13,7 @@ extends RigidBody3D
 var current_battery: float = 120.0
 
 signal collided(collider: Node)
+var last_collision_source := ""
 var target_waypoint: Vector3 = Vector3.INF
 var assigned_waypoint_index: int = -1
 var formation_offset: Vector3 = Vector3.ZERO
@@ -49,6 +50,7 @@ func _ready() -> void:
 	
 	if DisplayServer.get_name() != "headless":
 		_apply_color()
+		_add_visibility_marker()
 	reset_battery()
 	add_to_group("drones")
 	
@@ -74,6 +76,7 @@ func _ready() -> void:
 func _on_bumper_body_entered(body: Node) -> void:
 	if body == self or is_ancestor_of(body):
 		return
+	last_collision_source = "bumper-body"
 	collided.emit(body)
 
 func _on_bumper_area_entered(area: Area3D) -> void:
@@ -81,6 +84,7 @@ func _on_bumper_area_entered(area: Area3D) -> void:
 		return
 	var other_drone = area.get_parent()
 	if is_instance_valid(other_drone) and other_drone != self:
+		last_collision_source = "bumper-area"
 		collided.emit(other_drone)
 
 func game_over():
@@ -120,7 +124,30 @@ func _apply_color() -> void:
 		mat.emission_energy_multiplier = 1.5
 		mat.roughness = 0.2
 		mat.metallic = 0.1
+		var outline := ShaderMaterial.new()
+		outline.shader = preload("res://scripts/drone_outline.gdshader")
+		outline.set_shader_parameter("marker_color", drone_color)
+		outline.render_priority = 120
+		mat.next_pass = outline
 		mesh.material_override = mat
+
+func _add_visibility_marker() -> void:
+	# A fixed screen-size identifier stays legible in every swarm camera.
+	var marker := Label3D.new()
+	marker.name = "VisibilityMarker"
+	marker.text = "◇ %d" % (drone_id + 1)
+	marker.position = Vector3(0, 1.2, 0)
+	marker.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	marker.no_depth_test = true
+	marker.fixed_size = true
+	marker.pixel_size = 0.003
+	marker.font_size = 40
+	marker.outline_size = 12
+	marker.modulate = drone_color.lightened(0.35)
+	marker.outline_modulate = Color.BLACK
+	marker.render_priority = 125
+	marker.outline_render_priority = 124
+	add_child(marker)
 
 func go_to_waypoint(delta: float) -> void:
 	var to_target = target_waypoint - global_position

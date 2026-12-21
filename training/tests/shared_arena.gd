@@ -6,6 +6,11 @@ func _initialize() -> void:
 	_run.call_deferred()
 
 func _run() -> void:
+	var bridge := preload("res://scripts/airsim/swarm_bridge.gd")
+	var ned: Array = bridge._ned(Vector3(1, 2, 3))
+	assert(Vector3(ned[0], ned[1], ned[2]).is_equal_approx(Vector3(-3, 1, -2)))
+	assert(is_equal_approx(bridge.make_vehicle("test", Vector3.ZERO, Vector3.RIGHT).yaw, PI / 2))
+	assert(is_equal_approx(absf(bridge.make_vehicle("test", Vector3.ZERO, Vector3.BACK).yaw), PI))
 	var layout := Arena.read_layout()
 	assert(not layout.is_empty() and layout["fingerprint"].length() == 64)
 	var viewer = preload("res://scenes/airsim/octomap_viewer.tscn").instantiate()

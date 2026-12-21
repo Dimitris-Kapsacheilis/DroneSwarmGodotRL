@@ -1,12 +1,14 @@
 import argparse
 import math
 import subprocess
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 import torch
+import psutil
 from gymnasium import spaces
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback
@@ -15,11 +17,15 @@ from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import VecEnvWrapper, VecMonitor, VecNormalize
 
 from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
+from godot_rl.core.godot_env import GodotEnv
 from checkpoints import AtomicCheckpointCallback, load_normalized_env, save_model_atomically
 from diagnostics import TrainingDiagnostics
 from macro_ppo import MacroPPO
 from trajectory_policy import TrajectoryPolicy
+from adjacent_policy import AdjacentPolicy
+from graph_policy import GraphFeaturesExtractor
 from run_records import append_settings, create_run
+from contracts import make_contract, sha256_file, validate_contract
 
 
 ACTION_METRICS = (
@@ -41,6 +47,8 @@ METRIC_NAMES = (
     "patrol_heat_score",
     "simulated_seconds",
     "policy_decisions",
+    "drone_id",
+    "drone_distance",
     "started_moves",
     "busy_actions",
     "hold_actions",
@@ -48,13 +56,21 @@ METRIC_NAMES = (
     "patrol_drone_heat_gain",
     "patrol_revisit_events",
     "patrol_revisited_pct",
+    "contact_fraction", "distance_error", "longest_loss", "reacquisition_seconds",
+    "formation_rms", "formation_worst", "formation_time", "minimum_separation",
 )
-MONITOR_FIELDS = (*METRIC_NAMES, "termination_reason")
+MONITOR_FIELDS = (*METRIC_NAMES, "termination_reason", "layout_hash", "start_state_hash")
 PATROL_REWARD_OPTIONS = ("patrol_heat_reward_weight", "patrol_team_gain_reward_weight", "patrol_drone_gain_reward_weight",
                          "patrol_revisit_reward_weight")
 ENV_OPTIONS = (
+    "coverage_reward_total", "collision_penalty", "completion_bonus", "battery_seconds", "forest_profile",
+    "coverage_time_coefficient", "coverage_speed_bonus",
+    "max_accepted_actions_per_drone",
+    "teammate_collision_penalty",
     "mission", "sensor_shape", "scenario", "heat_decay_seconds", "heat_distance_falloff", "max_episode_timesteps",
     "cone_length_voxels", "mpc_prediction_horizon", "mpc_execution_steps", "action_mode", "nfz_training",
+    "drone_count", "graph_observations", "nfz_count",
+    "route_seed", "coverage_timing", "adjacent_safety", "joint_trace_limit",
     "patrol_revisit_seconds", *PATROL_REWARD_OPTIONS,
 )
 
@@ -64,7 +80,7 @@ PPO_PRESETS = {
     "small": dict(n_steps=256, batch_size=256, n_epochs=10, learning_rate=3e-4, ent_coef=0.0001,
                   layers=[64, 64], normalize=False),
 }
-CATEGORICAL_MODES = {"discrete": 7, "bounded_routes": 19}
+CATEGORICAL_MODES = {"discrete": 7, "bounded_routes": 19, "adjacent26": 27}
 
 
 class RollingBestReturnCallback(BaseCallback):
@@ -102,8 +118,23 @@ def voxel_count(value: str) -> int:
 
 
 def add_geometry_options(parser):
+    parser.add_argument("--forest_profile", type=int, choices=range(100), help="Fixed forest benchmark profile (0–99).")
+    parser.add_argument("--battery_seconds", type=float, help="Battery lifetime in simulated seconds.")
+    parser.add_argument("--coverage_reward_total", type=float, help="Reward for discovering all traversable voxels.")
+    parser.add_argument("--collision_penalty", type=float, help="Penalty for NFZ, obstacle and teammate collisions.")
+    parser.add_argument("--completion_bonus", type=float, help="Coverage completion reward per drone.")
+    parser.add_argument("--coverage_time_coefficient", type=float, help="Quadratic coverage time cost coefficient.")
+    parser.add_argument("--coverage_speed_bonus", type=float, help="Maximum bounded coverage speed bonus.")
+    parser.add_argument("--max_accepted_actions_per_drone", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--teammate_collision_penalty", type=float, help="Penalty magnitude for each colliding drone.")
+    parser.add_argument("--nfz_count", type=int, choices=range(7),
+                        help="Override scenario no-fly zone count (0–6).")
+    parser.add_argument("--route_seed", type=int, help="Independent seed for following and formation routes.")
+    parser.add_argument("--drone_count", type=int, choices=range(1, 7), help="Fixed roster size for this world.")
+    parser.add_argument("--graph_observations", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--adjacent_safety", choices=("legacy", "shadow", "enforce"), default=None)
     parser.add_argument("--action_mode", choices=("trajectory", "local_step", *CATEGORICAL_MODES),
-                        help="Autoregressive adjacent steps (default), relative XYZ, discrete moves, or bounded route choices.")
+                        help="Trajectory (default), relative XYZ, discrete moves, bounded routes, or adjacent26 one-voxel moves.")
     parser.add_argument("--nfz_training", choices=("block", "penalize"),
                         help="Local simulation: reject NFZ routes (default), or terminate with a penalty on entry.")
     parser.add_argument("--cone_length_voxels", type=voxel_count, help="Cone depth in voxels. Default 5.")
@@ -152,6 +183,8 @@ class EpisodeMetrics(VecEnvWrapper):
         for index, info in enumerate(infos):
             if not dones[index]:
                 continue
+            if not info.get("layout_hash") or not info.get("start_state_hash"):
+                raise RuntimeError("The simulator ended an episode without a valid reset state.")
             legacy_metrics = obs.get("_metrics")
             if legacy_metrics is None and "terminal_observation" in info:
                 terminal_metrics = info["terminal_observation"].get("_metrics", ())
@@ -200,6 +233,36 @@ def validate_trajectory_checkpoint(model, env):
         raise ValueError("Trajectory decoding needs raw boundary distances and commitment flags. Check the normalization file.")
 
 
+class ProjectGodotEnv(GodotEnv):
+    def _launch_env(self, path, port, show_window, framerate, seed, action_repeat, speedup, **options):
+        project = Path(__file__).resolve().parents[1]
+        command = [str(path), '--path', str(project)]
+        if not show_window:
+            command.extend(['--headless', '--disable-render-loop'])
+        command.extend(['--', f'--port={port}', f'--env_seed={seed}',
+                        f'--speedup={speedup}', f'--action_repeat={action_repeat}'])
+        command.extend(f'--{key}={str(value).lower() if isinstance(value, bool) else value}'
+                       for key, value in options.items())
+        self.proc = subprocess.Popen(command, creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
+
+
+class ProjectParallelEnv(StableBaselinesGodotEnv):
+    def __init__(self, path, count, args, options):
+        self.envs = []
+        self.n_parallel = count
+        self.results = None
+        try:
+            for index in range(count):
+                self.envs.append(ProjectGodotEnv(env_path=str(path), convert_action_space=True,
+                    port=args.port + index, seed=args.seed + index,
+                    show_window=index < (args.render_count if args.render_count is not None else (count if args.viz else 0)),
+                    speedup=args.speedup, action_repeat=args.action_repeat, **options))
+        except Exception:
+            self.close()
+            raise
+        self._check_valid_action_space()
+
+
 @contextmanager
 def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None):
     process = None
@@ -208,7 +271,7 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
     options = {
         key: getattr(args, key)
         for key in ENV_OPTIONS
-        if getattr(args, key) is not None
+        if getattr(args, key, None) is not None
     }
     if getattr(args, "macro_actions", False):
         options["macro_actions"] = "true"
@@ -216,7 +279,7 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
     if args.airsim_url:
         options["airsim_url"] = args.airsim_url
     try:
-        if args.godot_path:
+        if args.godot_path and args.n_parallel == 1:
             project = Path(__file__).resolve().parents[1]
             command = [str(Path(args.godot_path).resolve()), "--path", str(project)]
             if not args.viz:
@@ -230,11 +293,14 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
                 f"--env_seed={args.seed}",
                 f"--speedup={args.speedup}",
                 f"--action_repeat={args.action_repeat}",
-                *(f"--{key}={value}" for key, value in options.items()),
+                *(f"--{key}={str(value).lower() if isinstance(value, bool) else value}" for key, value in options.items()),
             ))
             process = subprocess.Popen(command, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
 
-        env = StableBaselinesGodotEnv(
+        if args.godot_path and args.n_parallel > 1:
+            env = ProjectParallelEnv(Path(args.godot_path).resolve(), args.n_parallel, args, options)
+        else:
+            env = StableBaselinesGodotEnv(
             env_path=args.env_path,
             show_window=args.viz,
             seed=args.seed,
@@ -243,13 +309,20 @@ def open_environment(args, godot_args=(), monitor_path=None, godot_log_path=None
             action_repeat=args.action_repeat,
             port=args.port,
             **options,
-        )
+            )
         metrics = EpisodeMetrics(env)
         monitored = VecMonitor(metrics, filename=monitor_path, info_keywords=MONITOR_FIELDS)
         mode = options.get("action_mode")
         requested_weights = {key: options[key] for key in (*PATROL_REWARD_OPTIONS, "patrol_revisit_seconds") if key in options}
         wants_penalties = options.get("nfz_training") == "penalize"
         settings = metrics.get_run_settings()
+        if any(not world or not world.get("spawn_valid") or world.get("initial_free_voxels", 0) <= 0
+               for world in settings):
+            raise RuntimeError("The simulator has an invalid spawn or empty traversable grid.")
+        if args.drone_count is not None and any(w["agent_count"] != args.drone_count for w in settings):
+            raise RuntimeError("The simulator did not apply the requested roster size.")
+        if args.graph_observations is not None and any(w["graph_observations"] != args.graph_observations for w in settings):
+            raise RuntimeError("The simulator did not apply the requested observation schema.")
         if wants_penalties and any(not world or world.get("nfz_training") != "penalize" for world in settings):
             raise RuntimeError("The Godot build did not apply simulated NFZ penalties. Re-export the current project.")
         if requested_weights and any(not world or any(
@@ -360,7 +433,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", default=1, type=int)
     parser.add_argument("--timesteps", "--max_timesteps", default=1_000_000, type=int)
     parser.add_argument("--max_episode_timesteps", type=int, help="Shared policy steps per episode. Use 0 to disable the cap.")
-    parser.add_argument("--mission", choices=("coverage", "patrol"))
+    parser.add_argument("--mission", choices=("coverage", "patrol", "following", "formation"))
     parser.add_argument("--sensor_shape", choices=("auto", "legacy", "box", "cone"))
     parser.add_argument("--scenario", choices=("standard", "open", "cluttered", "forest"))
     add_heat_options(parser)
@@ -372,11 +445,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--action_repeat", default=1, type=int)
     parser.add_argument("--macro_actions", action="store_true", help="Use decision-based PPO with elapsed sync-tick discounting.")
     parser.add_argument("--ppo_preset", choices=PPO_PRESETS, default="large", help="PPO settings for a new model.")
+    parser.add_argument("--policy_arch", choices=("shared", "flat", "graph", "no_messages"), default="shared")
     parser.add_argument("--n_steps", type=int, help="Override the preset's rollout length per agent.")
     parser.add_argument("--gamma", type=float, help="Discount per sync tick (also applies when resuming). Default 0.99 for new models.")
     parser.add_argument("--device", default="auto", help="Use CUDA when available, or select cpu or cuda explicitly.")
     parser.add_argument("--viz", action="store_true", help="Show the Godot window when using --env_path.")
+    parser.add_argument("--render_count", type=int, help="Number of visible worlds when launching the Godot project.")
     parser.add_argument("--resume_model_path", default=None, type=str)
+    parser.add_argument("--legacy_contract", action="store_true",
+                        help="Allow an unversioned checkpoint for replay only; provenance remains unverified.")
     parser.add_argument("--resume_learning_rate", type=float, help="Override the saved optimizer's learning rate when resuming.")
     parser.add_argument("--save_model_path", type=str)
     parser.add_argument("--save_checkpoint_frequency", default=10_000, type=int,
@@ -392,6 +469,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    if args.render_count is not None:
+        if not args.godot_path or not 0 <= args.render_count <= args.n_parallel:
+            parser.error("--render_count requires --godot_path and must be between 0 and --n_parallel")
+        args.viz = args.render_count > 0
+    graph_features = args.policy_arch != "shared"
+    if args.graph_observations is not None and args.graph_observations != graph_features:
+        parser.error("--graph_observations must match --policy_arch")
+    args.graph_observations = graph_features
+    if graph_features and args.action_mode not in (None, "trajectory"):
+        parser.error("Graph observations require trajectory actions")
     if (args.action_mode or "trajectory") == "trajectory":
         if args.onnx_export_path:
             parser.error("The feed-forward ONNX exporter cannot represent the autoregressive decoder. Use the zip checkpoint.")
@@ -403,12 +490,16 @@ def main() -> None:
         parser.error("CUDA was requested but is unavailable in this Python environment. Check torch and the NVIDIA driver.")
     if args.inference and args.resume_model_path is None:
         parser.error("--inference requires --resume_model_path")
-    if args.macro_actions and (args.inference or args.n_parallel != 1 or not (args.godot_path or args.env_path)):
-        parser.error("Macro PPO training requires one launched Godot world, not inference or editor mode.")
+    if args.macro_actions and (args.inference or not (args.godot_path or args.env_path)):
+        parser.error("Macro PPO training requires launched Godot worlds, not inference or editor mode.")
     if args.macro_actions and args.max_episode_timesteps == 0:
         parser.error("Macro PPO requires a finite episode cap.")
-    if args.n_parallel < 1 or (args.n_parallel > 1 and not args.env_path):
-        parser.error("--n_parallel must be positive and requires --env_path for multiple instances")
+    if args.n_parallel < 1 or (args.n_parallel > 1 and not (args.env_path or args.godot_path)):
+        parser.error("--n_parallel requires a positive count and a launched executable")
+    if args.forest_profile is not None:
+        parser.error("--forest_profile is reserved for held-out evaluation")
+    if args.seed <= 8000099 and args.seed + args.n_parallel - 1 >= 8000000:
+        parser.error("Training seeds overlap the held-out forest suite (8000000–8000099)")
     if args.airsim_bridge and (args.n_parallel != 1 or not (args.godot_path or args.env_path)):
         parser.error("The AirSim mirror requires a single simulator launched by the trainer")
     if min(args.speedup, args.action_repeat, args.timesteps) < 1 or (args.n_steps is not None and args.n_steps < 2):
@@ -426,6 +517,16 @@ def main() -> None:
     if args.episode_log_every < 0:
         parser.error("--episode_log_every must be nonnegative")
     validate_heat_options(parser, args)
+    for key in ("coverage_reward_total", "collision_penalty", "completion_bonus", "battery_seconds"):
+        value = getattr(args, key)
+        if value is not None and (not math.isfinite(value) or value < 0):
+            parser.error(f"--{key} must be finite and nonnegative")
+    if args.battery_seconds == 0:
+        parser.error("--battery_seconds must be positive")
+    if args.teammate_collision_penalty is not None and (
+        not math.isfinite(args.teammate_collision_penalty) or args.teammate_collision_penalty < 0
+    ):
+        parser.error("--teammate_collision_penalty must be finite and nonnegative")
     if not (args.godot_path or args.env_path) and any(
         getattr(args, key) is not None
         for key in ENV_OPTIONS
@@ -451,11 +552,21 @@ def main() -> None:
 
 
 def run(args, env, directory, record, worlds):
+    contract = make_contract(worlds, env.observation_space["obs"].shape, env.action_space)
+    import json
+    executable = args.godot_path or args.env_path
+    contract["engine_binary_sha256"] = sha256_file(executable) if executable else None
+    contract["launch_parameters"] = vars(args)
+    parent = Path(args.resume_model_path) if args.resume_model_path else None
+    if parent and not parent.is_file() and parent.suffix != ".zip":
+        parent = parent.with_suffix(".zip")
+    contract["parent_checkpoint_sha256"] = sha256_file(parent) if parent else None
+    (directory / "contract.json").write_text(json.dumps(contract, indent=2) + "\n", encoding="utf-8")
     trajectory = worlds[0].get("action_mode") == "trajectory"
     if trajectory and args.onnx_export_path:
         raise ValueError("Autoregressive trajectory checkpoints require Python inference.")
     model_type = MacroPPO if args.macro_actions else PPO
-    if args.macro_actions and (len(worlds) != 1 or not all(
+    if args.macro_actions and (not all(
         world.get("macro_actions") and world.get("shared_episode") and world.get("max_episode_timesteps", 0) > 0
         for world in worlds
     )):
@@ -472,8 +583,16 @@ def run(args, env, directory, record, worlds):
             args.resume_model_path, env=env, tensorboard_log=str(directory / "tensorboard"), device=args.device,
             **overrides,
         )
+        if getattr(model, "simulator_contract", None) is not None or not args.legacy_contract:
+            validate_contract(getattr(model, "simulator_contract", None), contract)
+        elif args.inference:
+            append_settings(record, "Legacy checkpoint", {"contract_verified": False})
+        else:
+            raise ValueError("Unversioned checkpoints cannot be resumed with a verified contract.")
         if trajectory:
             validate_trajectory_checkpoint(model, env)
+        if not args.inference and getattr(model, "policy_arch", "shared") != args.policy_arch:
+            raise ValueError("Resume with the checkpoint's policy architecture.")
         if not args.inference and getattr(model, "uses_macro_actions", False) != args.macro_actions:
             raise ValueError("Resume with the same tick-based or macro trainer used by the checkpoint.")
         if not args.inference:
@@ -492,9 +611,17 @@ def run(args, env, directory, record, worlds):
         schedule = args.linear_lr_schedule if args.linear_lr_schedule is not None else preset["normalize"]
         learning_rate = linear_schedule(rate, floor=0.1 if preset["normalize"] else 0.0) if schedule else rate
         if preset["normalize"] and not trajectory:
-            env = VecNormalize(env, norm_obs=True, norm_reward=not args.macro_actions, clip_obs=10.0, clip_reward=10.0, gamma=gamma)
+            env = VecNormalize(env, norm_obs=worlds[0].get("action_mode") != "adjacent26", norm_reward=not args.macro_actions, clip_obs=10.0, clip_reward=10.0, gamma=gamma)
+        policy_kwargs = {"net_arch": {"pi": preset["layers"], "vf": preset["layers"]}}
+        if args.policy_arch in ("graph", "no_messages"):
+            world = worlds[0]
+            policy_kwargs.update(features_extractor_class=GraphFeaturesExtractor, features_extractor_kwargs={
+                "capacity": world["peer_capacity"], "horizon": world["trajectory_waypoints"],
+                "state_offset": world["peer_state_offset"], "plan_offset": world["peer_plan_offset"],
+                "messages": args.policy_arch == "graph",
+            })
         model = model_type(
-            TrajectoryPolicy if trajectory else "MultiInputPolicy",
+            TrajectoryPolicy if trajectory else (AdjacentPolicy if worlds[0].get("action_mode") == "adjacent26" else "MultiInputPolicy"),
             env,
             ent_coef=preset["ent_coef"],
             learning_rate=learning_rate,
@@ -503,7 +630,7 @@ def run(args, env, directory, record, worlds):
             n_epochs=preset["n_epochs"],
             gamma=gamma,
             gae_lambda=0.95,
-            policy_kwargs={"net_arch": {"pi": preset["layers"], "vf": preset["layers"]}},
+            policy_kwargs=policy_kwargs,
             verbose=2,
             tensorboard_log=str(directory / "tensorboard"),
             device=args.device,
@@ -511,6 +638,9 @@ def run(args, env, directory, record, worlds):
 
     if not args.inference:
         model.uses_macro_actions = args.macro_actions
+        model.policy_arch = args.policy_arch
+    model.simulator_contract = contract
+    model._run_checkpoint_index = str((directory / "checkpoint_index.json").resolve())
 
     append_settings(record, "PPO", {
         key: getattr(model, key)
@@ -523,6 +653,8 @@ def run(args, env, directory, record, worlds):
         "timestep_unit": "completed drone decisions" if args.macro_actions else "drone transitions per sync tick",
         "network": model.policy.net_arch,
         "policy_class": type(model.policy).__name__,
+        "policy_arch": args.policy_arch,
+        "parameter_count": sum(p.numel() for p in model.policy.parameters()),
         "normalize_observations": isinstance(env, VecNormalize) and env.norm_obs,
         "normalize_rewards": isinstance(env, VecNormalize) and env.norm_reward,
     })
@@ -543,7 +675,13 @@ def run(args, env, directory, record, worlds):
         append_settings(record, "Outcome", {"status": "complete", "steps": args.timesteps})
         return
 
-    rollout_keys = ["coverage_pct", *ACTION_METRICS]
+    rollout_keys = ["coverage_pct", "drone_distance", *ACTION_METRICS]
+    if worlds[0].get("mission") == "following":
+        rollout_keys = ["contact_fraction", "distance_error", "longest_loss", "reacquisition_seconds", *ACTION_METRICS]
+    elif worlds[0].get("mission") == "formation":
+        rollout_keys = ["formation_rms", "formation_worst", "formation_time", "minimum_separation", *ACTION_METRICS]
+    if "drone_distance" not in rollout_keys:
+        rollout_keys.append("drone_distance")
     if any(world.get("mission") == "patrol" for world in worlds):
         rollout_keys.extend(("patrol_heat_score", "patrol_heat_pct", "patrol_mean_heat_pct", "patrol_mean_cold_pct",
                              "patrol_team_heat_gain", "patrol_drone_heat_gain", "patrol_revisit_events", "patrol_revisited_pct"))
@@ -565,6 +703,7 @@ def run(args, env, directory, record, worlds):
     logger = configure(str(directory), ["stdout", "log", "csv", "tensorboard"])
     model.set_logger(logger)
     logger.log(launch)
+    started = time.perf_counter()
     try:
         model.learn(
             total_timesteps=args.timesteps,
@@ -592,6 +731,8 @@ def run(args, env, directory, record, worlds):
         export_onnx(model, onnx_path)
     append_settings(record, "Outcome", {
         "status": "complete", "model": save_path.resolve(), "model_timesteps": model.num_timesteps,
+        "training_wall_seconds": time.perf_counter() - started,
+        "process_rss_bytes": psutil.Process().memory_info().rss,
     })
 
 

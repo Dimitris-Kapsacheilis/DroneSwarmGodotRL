@@ -21,10 +21,16 @@ extends Control
 
 var view_containers: Array[SubViewportContainer] = []
 var master_all_checkbox: CheckBox = null
+var unvisited_option: OptionButton
 var created_drone_checkboxes: Dictionary = {}
 var _is_updating_toggles: bool = false
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	for control in [$MissionStats, $DroneSpeed, $TrailToggles, $ViewLayoutOption]:
+		control.set_meta("hud_origin", control.position)
+	get_viewport().size_changed.connect(_fit_controls)
+	_fit_controls()
 	# Fallback search for MultiViewContainer if path differs
 	if multi_view_container == null:
 		multi_view_container = get_tree().root.find_child("MultiViewContainer", true, false)
@@ -42,6 +48,14 @@ func _ready() -> void:
 	# 3. Setup Multi-Screen Dropdown (Default: Top-Down view)
 	_setup_layout_dropdown()
 
+func _fit_controls() -> void:
+	# Keep controls inside short windows while preserving their logical hit areas.
+	var height := get_viewport().get_visible_rect().size.y
+	var factor := clampf(height / 560.0, 0.65, 1.0)
+	for control in [$MissionStats, $DroneSpeed, $TrailToggles, $ViewLayoutOption]:
+		control.scale = Vector2.ONE * factor
+		control.position = control.get_meta("hud_origin") * factor
+
 func _process(_delta: float) -> void:
 	if grid_manager != null:
 		var patrol: bool = grid_manager.is_patrol()
@@ -54,10 +68,15 @@ func _process(_delta: float) -> void:
 			heat_score_text.text = "Heat %.1f / %d free\nRevisited %.2f%% (%.0fs gap)" % [
 				grid_manager.patrol_heat.total_heat, grid_manager.total_traversable_cells,
 				grid_manager.patrol_heat.revisited_percent(grid_manager.total_traversable_cells), grid_manager.patrol_heat.revisit_seconds]
+		elif grid_manager.is_route_mission() and grid_manager.route_mission:
+			var metrics: Dictionary = grid_manager.route_mission.metrics(get_tree().get_nodes_in_group("drones").size())
+			coverage_text.text = ("Contact %.1f%%" % (100.0 * metrics.contact_fraction)) if grid_manager.mission == "following" else ("Slot RMS %.2f" % metrics.formation_rms)
 		else:
 			coverage_text.text = "Coverage %.2f%%" % grid_manager.get_coverage_percentage()
 
 	# Dynamically register drone checkboxes as drones spawn
+	if unvisited_option and grid_manager:
+		unvisited_option.visible = grid_manager.mission == "coverage"
 	_sync_drone_checkboxes()
 
 # =====================================================
@@ -83,9 +102,9 @@ func _setup_layout_dropdown() -> void:
 		
 		layout_option_button.item_selected.connect(_on_layout_selected)
 		
-		# Set default to index 0: 1 Screen (Top-Down View)
-		layout_option_button.selected = 0
-		_on_layout_selected(0)
+		# Show all four camera views by default.
+		layout_option_button.selected = 6
+		_on_layout_selected(6)
 
 func _on_layout_selected(index: int) -> void:
 	if multi_view_container == null or view_containers.size() < 4:
@@ -160,7 +179,20 @@ func _setup_trail_toggle_ui() -> void:
 	for child in trail_toggles_container.get_children():
 		child.queue_free()
 
+	unvisited_option = OptionButton.new()
+	unvisited_option.add_item("Unvisited: Auto 80%", 0)
+	unvisited_option.add_item("Unvisited: Always", 1)
+	unvisited_option.add_item("Unvisited: Off", 2)
+	if grid_manager:
+		unvisited_option.select(grid_manager.unvisited_display_mode)
+	unvisited_option.item_selected.connect(func(index: int):
+		if grid_manager:
+			grid_manager.unvisited_display_mode = index
+	)
+	trail_toggles_container.add_child(unvisited_option)
+
 	master_all_checkbox = CheckBox.new()
+	master_all_checkbox.custom_minimum_size.y = 36
 	master_all_checkbox.text = "All Trails"
 	master_all_checkbox.button_pressed = true
 	master_all_checkbox.toggled.connect(_on_all_trails_toggled)
@@ -170,6 +202,8 @@ func _sync_drone_checkboxes() -> void:
 	if trail_toggles_container == null or grid_manager == null:
 		return
 	var patrol: bool = grid_manager.is_patrol()
+	if grid_manager.is_route_mission():
+		return
 	if master_all_checkbox:
 		master_all_checkbox.text = "Heat Map" if patrol else "All Trails"
 	if patrol:
@@ -185,6 +219,7 @@ func _sync_drone_checkboxes() -> void:
 		if not created_drone_checkboxes.has(d_id):
 			var d_color: Color = drone.drone_color if "drone_color" in drone else Color.WHITE
 			var cb = CheckBox.new()
+			cb.custom_minimum_size.y = 36
 			var name_label = "Drone %d Trail" % (drone.drone_id + 1 if drone.drone_id >= 0 else d_id)
 			cb.text = name_label
 			cb.button_pressed = master_all_checkbox.button_pressed if master_all_checkbox else true

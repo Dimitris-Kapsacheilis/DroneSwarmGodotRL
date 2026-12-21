@@ -3,10 +3,21 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 from tools.airsim.shared_arena import SharedArena
-from tools.airsim.swarm_bridge import MAP_HEADER, MAP_LEAF, Mirror, octomap_binary_node_count, pack_map, parse_drones
+from tools.airsim.swarm_bridge import ContextTracker, MAP_HEADER, MAP_LEAF, Mirror, octomap_binary_node_count, pack_map, parse_drones
 
 
 class AirSimProtocolTest(unittest.TestCase):
+    def test_episode_context_rejects_stale_frames_and_layout_changes(self):
+        tracker = ContextTracker()
+        context = dict(episode=1, tick=4, simulation_seconds=0.1, layout_hash="a" * 64)
+        tracker.accept(1, context)
+        for sequence, changed in ((1, context), (2, dict(context, tick=3)),
+                                  (2, dict(context, layout_hash="b" * 64)),
+                                  (2, dict(context, episode=0))):
+            with self.assertRaises(ValueError):
+                tracker.accept(sequence, changed)
+        tracker.accept(2, dict(context, episode=2, tick=0, simulation_seconds=0, layout_hash="b" * 64))
+
     def test_octomap_node_count_counts_branches_and_both_leaf_states(self):
         body = bytes([0b00000011, 0, 0b00001001, 0])
         self.assertEqual(octomap_binary_node_count(body), 4)

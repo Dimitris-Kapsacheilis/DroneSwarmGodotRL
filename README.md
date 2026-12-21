@@ -16,6 +16,8 @@ Coverage shows the total coverage percentage and builds up each drone's voxel tr
 
 The default [trajectory policy](docs/rl_interface.md#rolling-trajectories) predicts 20 adjacent voxels with a GRU, commits three and executes one before replanning. Teammates observe the latest published plan. Start a fresh checkpoint for this action space.
 
+For a single choice among the 26 neighboring voxels and hold, train with `--action_mode adjacent26`. See the [RL interface](docs/rl_interface.md#action-modes) for the action indices and availability checks.
+
 ## Swarm Sandbox
 
 Open `scenes/sandbox.tscn` in Godot and press **F6**, or launch it from the project directory:
@@ -65,3 +67,11 @@ This runs a short PPO smoke test. Remove `-Smoke` for a full training session an
 Start with [Verify a Checkpoint](docs/training_setup.md#verify-a-checkpoint) to replay a checkpoint or compare it against earlier checkpoints and random or idle baselines. See the [RL interface](docs/rl_interface.md) for mission behavior, sensor geometry, and episode limits. The older masked PPO experiments require discrete actions.
 
 Run `training/Test-Project.ps1` to check a change; add `-Render` to verify the patrol trail and sandbox. Git LFS is needed for tracked binary assets. Export a fresh build into `exports/` before using a packaged executable.
+
+See the [benchmark protocol](docs/benchmark_protocol.md) for versioned checkpoint records, matched selection trials and final evaluation.
+
+See [route missions](docs/route_missions.md) for following and formation settings and replay.
+
+### Joint safety options
+
+Forest coverage training and evaluation accept `-AdjacentSafety legacy|shadow|enforce`. The default is legacy. See the [RL interface](docs/rl_interface.md#adjacent26-joint-safety) for transition semantics and the [benchmark protocol](docs/benchmark_protocol.md#adjacent26-coverage-diagnostics) for serial frozen-policy evaluation.

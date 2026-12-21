@@ -18,7 +18,38 @@ var current_leader: Drone = null
 
 var drones: Array[Drone] = []
 var swarm_failed: bool = false
+var _collision_positions: Dictionary = {}
+var minimum_swept_separation := INF
+var collision_event: Dictionary = {}
+
+func record_collision(source: String, first: int, second: int = -1) -> void:
+	if collision_event.is_empty():
+		collision_event = {"source": source, "physics_frame": Engine.get_physics_frames(),
+			"pair_ids": [first, second]}
+
+
+func _physics_process(_delta: float) -> void:
+	if swarm_failed or not is_instance_valid(grid_manager):
+		return
+	for i in range(drones.size()):
+		var first = drones[i]
+		for j in range(i + 1, drones.size()):
+			var second = drones[j]
+			var relative: Vector3 = first.global_position - second.global_position
+			var old_relative: Vector3 = _collision_positions.get(first.get_instance_id(), first.global_position) - _collision_positions.get(second.get_instance_id(), second.global_position)
+			var closest := Geometry3D.get_closest_point_to_segment(Vector3.ZERO, old_relative, relative)
+			minimum_swept_separation = minf(minimum_swept_separation, closest.length())
+			if grid_manager.world_to_grid(first.global_position) == grid_manager.world_to_grid(second.global_position) or closest.length() < 0.65:
+				record_collision("same-cell" if grid_manager.world_to_grid(first.global_position) == grid_manager.world_to_grid(second.global_position) else "swept-center", first.drone_id, second.drone_id)
+				first.get_node("AIController3D")._on_drone_collided(second)
+	for drone in drones:
+		_collision_positions[drone.get_instance_id()] = drone.global_position
 var last_failure_reason: String = ""
+var layout_hash := ""
+var start_state_hash := ""
+var spawn_valid := false
+var episode_id := 0
+var episode_start_frame := 0
 
 var _drone_colors := [
 	Color(1.0, 0.2, 0.2),
@@ -28,6 +59,8 @@ var _drone_colors := [
 ]
 
 func _ready() -> void:
+	# Check all movements before Sync captures rewards and terminal state.
+	process_physics_priority = 90
 	rng.randomize()
 
 	if not drone_packed_scene:
@@ -77,6 +110,14 @@ func trigger_swarm_failure(reason: String = "", _agent_actions: int = -1) -> voi
 		print("[Episode] ", reason)
 
 func reset_environment() -> void:
+	collision_event.clear()
+	var world := get_parent()
+	if world and world.has_method("reset_joint_episode"):
+		world.reset_joint_episode()
+	minimum_swept_separation = INF
+	_collision_positions.clear()
+	episode_id += 1
+	episode_start_frame = Engine.get_physics_frames()
 	swarm_failed = false
 	last_failure_reason = ""
 
@@ -100,12 +141,23 @@ func reset_environment() -> void:
 
 	# 4. Respawn drones
 	reset_swarm_pos()
+	for drone in drones:
+		_collision_positions[drone.get_instance_id()] = drone.global_position
+	if not grid_manager.reset_route_mission(drones):
+		spawn_valid = false
+	if spawn_valid:
+		layout_hash = _layout_digest()
+		start_state_hash = _start_digest()
+	else:
+		layout_hash = ""
+		start_state_hash = ""
 	var coordinator := get_node_or_null("../TrajectoryCoordinator")
 	if coordinator:
 		coordinator.reset_episode()
 
 func reset_swarm_pos() -> void:
 	var spawn_positions := _find_spawn_positions(drones.size())
+	spawn_valid = spawn_positions.size() == drones.size()
 	if spawn_positions.size() != drones.size():
 		push_error("The grid has too few free cells to spawn the swarm.")
 		return
@@ -113,6 +165,80 @@ func reset_swarm_pos() -> void:
 	for i in range(drones.size()):
 		var drone = drones[i]
 		drone.reset_flight_state(spawn_positions[i])
+
+# Quantize world coordinates to 1e-4 units and sort unordered geometry.
+func _quantized(v: Vector3) -> Array:
+	return [roundi(v.x * 10000), roundi(v.y * 10000), roundi(v.z * 10000)]
+
+func _layout_digest() -> String:
+	var geometry: Array[String] = []
+	var shape_cache := {}
+	for body in get_tree().get_nodes_in_group("obstacles"):
+		if not body is Node3D or body.is_queued_for_deletion():
+			continue
+		var shapes: Array = body.find_children("*", "CollisionShape3D", true, false)
+		if body is CollisionShape3D:
+			shapes.append(body)
+		for node in shapes:
+			if node.disabled or not node.shape:
+				continue
+			var shape: Shape3D = node.shape
+			if not shape_cache.has(shape):
+				var vertices: Array[String] = []
+				var mesh := shape.get_debug_mesh()
+				if mesh:
+					for vertex in mesh.get_faces():
+						vertices.append(JSON.stringify(_quantized(vertex)))
+				vertices.sort()
+				shape_cache[shape] = JSON.stringify(vertices).sha256_text()
+			var transform: Transform3D = node.global_transform
+			geometry.append(JSON.stringify([shape.get_class(), shape_cache[shape],
+				_quantized(transform.origin), _quantized(transform.basis.x),
+				_quantized(transform.basis.y), _quantized(transform.basis.z)]))
+	geometry.sort()
+	var zones: Array[String] = []
+	if is_instance_valid(nfz_manager):
+		for zone in nfz_manager.zones:
+			var polygon: Array[String] = []
+			for point in zone.polygon:
+				polygon.append(JSON.stringify([roundi(point.x * 10000), roundi(point.y * 10000)]))
+			var ring := _canonical_ring(polygon)
+			zones.append(JSON.stringify([ring, roundi(zone.min_altitude * 10000), roundi(zone.max_altitude * 10000)]))
+	zones.sort()
+	var cells: Array[String] = []
+	for cell in grid_manager.blocked_cells:
+		cells.append(JSON.stringify([cell.x, cell.y, cell.z]))
+	cells.sort()
+	return JSON.stringify([1, _quantized(Vector3(grid_manager.grid_size)),
+		roundi(grid_manager.cell_size * 10000), geometry, zones, cells]).sha256_text()
+
+func _canonical_ring(points: Array[String]) -> Array:
+	var best := ""
+	var result: Array = []
+	for direction in [1, -1]:
+		for start in range(points.size()):
+			var candidate: Array[String] = []
+			for offset in range(points.size()):
+				candidate.append(points[posmod(start + direction * offset, points.size())])
+			var key := JSON.stringify(candidate)
+			if best.is_empty() or key < best:
+				best = key
+				result = candidate
+	return result
+
+func _start_digest() -> String:
+	var poses: Array = []
+	for drone in drones:
+		var navigator = drone.get_node("Navigator")
+		poses.append([drone.drone_id, _quantized(drone.global_position), _quantized(navigator.sensor_heading)])
+	var route: Array = []
+	if grid_manager.is_route_mission() and grid_manager.route_mission:
+		var mission = grid_manager.route_mission
+		var offsets: Array = []
+		for slot in mission.slots:
+			offsets.append(_quantized(slot))
+		route = [mission.mode, _quantized(mission.route_start), _quantized(mission.route_end), offsets]
+	return JSON.stringify([1, layout_hash, poses, route]).sha256_text()
 
 func _find_spawn_positions(count: int) -> Array[Vector3]:
 	var result: Array[Vector3] = []
@@ -170,7 +296,3 @@ func _try_spawn_cell(coord: Vector3i, positions: Array[Vector3]) -> void:
 		if candidate.distance_squared_to(other) < maxf(min_drone_spawn_distance, clearance) ** 2 or candidate == other:
 			return
 	positions.append(candidate)
-
-func _physics_process(_delta: float) -> void:
-	if is_rl_training:
-		return

@@ -1,15 +1,21 @@
 import math
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
 import torch
 from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecNormalize
+from stable_baselines3 import PPO
+from stable_baselines3.common.vec_env import DummyVecEnv
+import gymnasium as gym
 
 from diagnostics import TrainingDiagnostics
 from train_sb3 import validate_trajectory_checkpoint, validate_trajectory_space
 from trajectory_policy import TrajectoryPolicy
+from checkpoints import save_model_atomically
 
 
 class TrajectoryPolicyTest(unittest.TestCase):
@@ -40,6 +46,32 @@ class TrajectoryPolicyTest(unittest.TestCase):
             self.policy.zero_grad()
             replay_scores.mean().backward()
             self.assertGreater(self.policy.decoder.weight_hh_l0.grad.norm().item(), 0)
+
+    def test_short_horizon_checkpoint_replay(self):
+        class ShortEnv(gym.Env):
+            observation_space = spaces.Dict({"obs": spaces.Box(-1, 1, shape=(184,), dtype=np.float32)})
+            action_space = spaces.MultiDiscrete([6] * 4)
+
+            def reset(self, *, seed=None, options=None):
+                return {"obs": np.zeros(184, dtype=np.float32)}, {}
+
+        env = DummyVecEnv([ShortEnv])
+        self.addCleanup(env.close)
+        model = PPO(TrajectoryPolicy, env, n_steps=2, batch_size=2, device="cpu",
+                    policy_kwargs={"net_arch": [32]})
+        obs = env.reset()
+        obs["obs"][:, -22:-16] = 1
+        obs["obs"][:, -16:-12] = [1, 0, 0, 1]
+        with torch.no_grad():
+            action, value, _ = model.policy({k: torch.from_numpy(v) for k, v in obs.items()}, deterministic=True)
+        with tempfile.TemporaryDirectory() as temp:
+            path = save_model_atomically(model, Path(temp) / "model.zip")
+            loaded = PPO.load(path, device="cpu")
+            with torch.no_grad():
+                actual, actual_value, _ = loaded.policy(
+                    {k: torch.from_numpy(v) for k, v in obs.items()}, deterministic=True)
+            torch.testing.assert_close(actual, action)
+            torch.testing.assert_close(actual_value, value, rtol=1e-5, atol=1e-6)
 
     def test_locked_prefix_has_zero_log_probability_cost(self):
         with torch.no_grad():

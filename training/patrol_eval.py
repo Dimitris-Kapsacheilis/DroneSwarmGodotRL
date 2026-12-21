@@ -4,6 +4,7 @@ from collections import deque
 from statistics import mean
 
 import numpy as np
+from benchmark import comparison_pairs, paired_rows, paired_statistics
 
 
 AXES = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]])
@@ -89,18 +90,16 @@ def patrol_report(totals, trials, seeds, trial_seconds, revisit_seconds):
                          " | ".join(f"{value:.2f}%" for value in values) + f" | {hits} |")
         lines.append("")
         if len(policies) > 1:
-            reference = next((item for item in policies if item[0] == "sweep"), policies[-1])
-            comparisons = [(label, rows, *reference) for label, rows in policies if label != reference[0]]
-            checkpoints = [item for item in policies if item[0].startswith("PPO ")]
-            if len(checkpoints) > 1 and reference[0] != checkpoints[0][0]:
-                comparisons.extend((*item, *checkpoints[0]) for item in checkpoints[1:])
-            for label, rows, reference_label, reference_rows in comparisons:
-                differences = [a["patrol_window_heat_pct"] - b["patrol_window_heat_pct"]
-                               for a, b in zip(rows, reference_rows, strict=True)]
-                wins = sum(delta > 1e-6 for delta in differences)
+            for (label, key), (reference_label, reference_key) in comparison_pairs(trials, totals, scenario):
+                rows, reference_rows = totals[scenario, key], totals[scenario, reference_key]
+                pairs = paired_rows(rows, reference_rows)
+                stats = paired_statistics(rows, reference_rows, "patrol_window_heat_pct")
                 revisit_delta = mean(a["patrol_revisited_pct"] - b["patrol_revisited_pct"]
-                                     for a, b in zip(rows, reference_rows, strict=True))
-                lines.append(f"- {label} vs {reference_label}: {mean(differences):+.2f} pp window heat; "
-                             f"higher on {wins}/{len(differences)} paired trials; {revisit_delta:+.2f} pp revisited.")
+                                     for a, b in pairs)
+                error = stats["standard_error"]
+                uncertainty = f"{error:.2f} pp SE" if error is not None else "SE unavailable"
+                lines.append(f"- {label} vs {reference_label}: {stats['mean_difference']:+.2f} pp window heat "
+                             f"({uncertainty}); {stats['wins']}/{stats['ties']}/{stats['losses']} seed wins/ties/losses; "
+                             f"{revisit_delta:+.2f} pp revisited.")
             lines.append("")
     return "\n".join(lines) + "\n"

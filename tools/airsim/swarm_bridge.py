@@ -28,6 +28,30 @@ BRANCH_CHILDREN = [children.count(3) for children in CHILDREN]
 LOG = logging.getLogger("swarm_bridge")
 
 
+class ContextTracker:
+    """Validate optional episode metadata within one mirror connection."""
+    def __init__(self):
+        self.sequence = -1
+        self.episode = -1
+        self.tick = -1
+        self.seconds = -1.0
+        self.layout = None
+
+    def accept(self, sequence, context):
+        if type(sequence) is not int or sequence <= self.sequence:
+            raise ValueError("Repeated or invalid frame sequence")
+        episode, tick = context.get("episode"), context.get("tick")
+        seconds, layout = context.get("simulation_seconds"), context.get("layout_hash")
+        if (type(episode) is not int or episode < 0 or type(tick) is not int or tick < 0
+                or not isinstance(seconds, (float, int)) or not math.isfinite(seconds) or seconds < 0
+                or not isinstance(layout, str) or not re.fullmatch(r"[0-9a-f]{64}", layout)):
+            raise ValueError("Invalid episode context")
+        if episode < self.episode or (episode == self.episode and (
+                tick < self.tick or seconds < self.seconds or layout != self.layout)):
+            raise ValueError("Stale or inconsistent episode context")
+        self.sequence, self.episode, self.tick, self.seconds, self.layout = sequence, episode, tick, seconds, layout
+
+
 def xyz(values):
     if not isinstance(values, (tuple, list)) or len(values) != 3:
         raise ValueError("A position must have three NED coordinates")
@@ -291,9 +315,11 @@ async def serve(args, snapshots, live_map=None, arena=None, ros_publisher=None):
         active = True
         sender = None
         try:
-            await socket.send(json.dumps(dict(type="hello", version=2, arena=arena_fingerprint)))
+            await socket.send(json.dumps(dict(type="hello", version=2, arena=arena_fingerprint,
+                                              capabilities=["episode_context_v1"])))
             sender = asyncio.create_task(send_maps(socket))
             registered = False
+            context_tracker = ContextTracker()
             async for payload in socket:
                 if not isinstance(payload, str):
                     raise ValueError("Expected JSON control message")
@@ -303,6 +329,12 @@ async def serve(args, snapshots, live_map=None, arena=None, ros_publisher=None):
                     raise ValueError("Expected a v2 roster followed by state updates")
                 if message.get("arena", "") != arena_fingerprint:
                     raise ValueError("The Godot shared arena does not match the bridge")
+                if "context" in message:
+                    if not isinstance(message["context"], dict):
+                        raise ValueError("Invalid episode context")
+                    context_tracker.accept(message["seq"], message["context"])
+                elif context_tracker.sequence >= 0:
+                    raise ValueError("Episode context disappeared")
                 rows = parse_drones(message["drones"])
                 await loop.run_in_executor(worker, mirror.update, mode, rows)
                 if mode == "roster":
@@ -311,6 +343,10 @@ async def serve(args, snapshots, live_map=None, arena=None, ros_publisher=None):
                         for name in map_roster:
                             camera_scans.setdefault(name, CameraScans())
                 registered = True
+                if args.trace_jsonl:
+                    with Path(args.trace_jsonl).open("a", encoding="utf-8") as trace:
+                        trace.write(json.dumps({"authority": "godot_mirror", "mock": args.mock,
+                                                "packet": message, "ack_sequence": message["seq"]}) + "\n")
                 await socket.send(json.dumps(dict(type="ack", version=2, seq=message["seq"], count=len(rows),
                                                   waypoints=sum(row[2] is not None for row in rows.values()), mock=args.mock)))
         except ConnectionClosed:
@@ -391,6 +427,7 @@ def main():
     parser.add_argument("--map-report-json", type=Path, help="Optional path for the latest live map diagnostics.")
     parser.add_argument("--without-map", action="store_true", help="Do not import ROS; still mirror drones.")
     parser.add_argument("--mock", action="store_true", help="Run without AirSim or ROS and send sample map layers.")
+    parser.add_argument("--trace-jsonl", help="Append received mirror packets and acknowledgments to a local trace.")
     args = parser.parse_args()
     arena = None
     try:

@@ -8,13 +8,19 @@ const ForestTree = preload("res://scripts/maps/forest_tree.gd")
 @export_group("Training Map")
 @export_enum("standard", "forest") var training_map := "standard"
 @export var forest_seed := 1
+@export var randomize_forest_each_episode := true
+var repeat_forest_layout := false
+@export_range(1, 200, 1) var forest_tree_count_min := 8
+@export_range(1, 200, 1) var forest_tree_count_max := 80
+@export_range(0.05, 0.98, 0.01) var forest_random_height_min := 0.15
+@export_range(0.05, 0.98, 0.01) var forest_random_height_max := 0.98
 @export_range(2.5, 8.0, 0.1) var forest_spacing := 4.0
 ## Mean tree height as a fraction of the map's vertical extent.
 @export_range(0.1, 0.98, 0.01) var forest_height_fraction := 0.8
 ## Maximum proportional variation around the mean tree height.
 @export_range(0.0, 0.5, 0.01) var forest_height_variation := 0.1
-@export_range(0.5, 20.0, 0.1) var forest_crown_width_min := 2.2
-@export_range(0.5, 20.0, 0.1) var forest_crown_width_max := 3.2
+@export_range(0.5, 20.0, 0.1) var forest_crown_width_min := 0.8
+@export_range(0.5, 20.0, 0.1) var forest_crown_width_max := 5.5
 var _forest_ground: MeshInstance3D
 
 @onready var grid_manager = get_node_or_null("../GridManager") as GridManager
@@ -42,6 +48,11 @@ var placed_obstacles: Array[Node3D] = []
 var shared_arena: Dictionary = {}
 var _shared_root: Node3D
 var _spawn_generation := 0
+var _forest_episode := 0
+
+func reset_forest_sequence(seed_value: int) -> void:
+	forest_seed = seed_value
+	_forest_episode = 0
 
 func _ready() -> void:
 	if grid_manager:
@@ -102,7 +113,32 @@ func _spawn_forest() -> void:
 		_forest_ground.position = Vector3(spawn_box_size.x * 0.5, 0.02, spawn_box_size.z * 0.5)
 		add_child(_forest_ground)
 	var forest_rng := RandomNumberGenerator.new()
-	forest_rng.seed = forest_seed
+	forest_rng.seed = hash("%d:%d" % [forest_seed, 0 if repeat_forest_layout else _forest_episode]) if randomize_forest_each_episode else forest_seed
+	_forest_episode += 1
+	if randomize_forest_each_episode:
+		var count := forest_rng.randi_range(mini(forest_tree_count_min, forest_tree_count_max), maxi(forest_tree_count_min, forest_tree_count_max))
+		var placed: Array[Vector2] = []
+		var radii: Array[float] = []
+		for i in range(count):
+			var width := forest_rng.randf_range(minf(forest_crown_width_min, forest_crown_width_max), maxf(forest_crown_width_min, forest_crown_width_max))
+			var radius := width * 0.5
+			for attempt in range(100):
+				var point := Vector2(forest_rng.randf_range(radius, spawn_box_size.x - radius), forest_rng.randf_range(radius, spawn_box_size.z - radius))
+				if point.distance_to(Vector2(1.5, 1.5)) <= spawn_safe_radius + radius:
+					continue
+				var clear := true
+				for j in range(placed.size()):
+					if point.distance_to(placed[j]) < radius + radii[j]:
+						clear = false
+						break
+				if not clear:
+					continue
+				var height := spawn_box_size.y * forest_rng.randf_range(minf(forest_random_height_min, forest_random_height_max), maxf(forest_random_height_min, forest_random_height_max))
+				_add_forest_tree(point.x, point.y, height, width, forest_rng.randf())
+				placed.append(point)
+				radii.append(radius)
+				break
+		return
 	var x := forest_spacing * 0.5
 	while x < spawn_box_size.x:
 		var z := forest_spacing * 0.5
@@ -120,15 +156,18 @@ func _spawn_forest() -> void:
 					minf(forest_crown_width_min, forest_crown_width_max),
 					maxf(forest_crown_width_min, forest_crown_width_max)
 				)
-				var tree := ForestTree.create(height, width, forest_rng.randf())
-				tree.position = Vector3(px, 0, pz)
-				tree.add_to_group("obstacles")
-				add_child(tree)
-				placed_obstacles.append(tree)
-				if grid_manager:
-					grid_manager.register_obstacle(tree)
+				_add_forest_tree(px, pz, height, width, forest_rng.randf())
 			z += forest_spacing
 		x += forest_spacing
+
+func _add_forest_tree(px: float, pz: float, height: float, width: float, variant: float) -> void:
+	var tree := ForestTree.create(height, width, variant)
+	tree.position = Vector3(px, 0, pz)
+	tree.add_to_group("obstacles")
+	add_child(tree)
+	placed_obstacles.append(tree)
+	if grid_manager:
+		grid_manager.register_obstacle(tree)
 
 func _spawn_single_obstacle_guaranteed() -> void:
 	var is_flying = rng.randf() < 0.5

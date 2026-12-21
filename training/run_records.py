@@ -1,4 +1,5 @@
 import json
+import platform
 import subprocess
 from datetime import datetime
 from importlib.metadata import version
@@ -30,8 +31,17 @@ def create_run(base, name, args):
         pass
     with record.open("w", encoding="utf-8") as file:
         file.write(f"Started: {timestamp.isoformat()}\nGit revision: {revision}\nWorking tree modified: {dirty}\n")
+        file.write(f"Python: {platform.python_version()}\nPlatform: {platform.platform()}\n")
         for package in ("godot-rl", "stable-baselines3", "torch", "numpy"):
             file.write(f"{package}: {version(package)}\n")
+        try:
+            driver = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                text=True, timeout=5, stderr=subprocess.DEVNULL,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            driver = "unavailable"
+        file.write(f"NVIDIA devices and drivers: {driver}\n")
     append_settings(record, "Launch parameters", vars(args))
     print(f"Run directory: {directory.resolve()}")
     return directory, record

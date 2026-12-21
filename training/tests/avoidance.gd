@@ -20,7 +20,7 @@ func _check_avoidance() -> void:
 	var controller := drone.get_node("AIController3D")
 	controller.configure_actions("discrete", 1, 1, 4)
 	drone.reset_flight_state(Vector3(5.5, 5.5, 5.5))
-	teammate.reset_flight_state(Vector3(5.5, 5.5, 9.5))
+	teammate.reset_flight_state(Vector3(5.5, 5.5, 9.0))
 	swarm.drones[2].reset_flight_state(Vector3(20.5, 20.5, 20.5))
 	zones.instantiate_zone(Rect2(7.0, 4.0, 3.0, 3.0))
 	grid.reset_grid()
@@ -34,7 +34,7 @@ func _check_avoidance() -> void:
 	var obs: Array[float] = controller.get_obs()["obs"]
 	var observations_ok := (
 		is_equal_approx(obs[17], 1.5 / 30.0) and obs[18] == 0.0 and obs[19] == 0.0
-		and is_equal_approx(obs[27], 4.0 / 30.0) and is_equal_approx(obs[52], 4.0 / 30.0)
+		and is_equal_approx(obs[27], 4.0 / 30.0) and is_equal_approx(obs[52], 3.5 / 30.0)
 		and obs[74] < 0.0 and obs[76] < 0.0 and obs[85] < 0.0 and obs[86] > 0.0
 	)
 	controller.set_action({"flight_waypoint": 0}) # NFZ along +X.
@@ -110,12 +110,16 @@ func _check_nfz_entry(grid: GridManager, swarm: Node, drone: Node3D, controller:
 
 
 func _check_failure(swarm: Node, collider: Node, magnitude: float, metric: String) -> bool:
+	swarm.swarm_failed = false
+	swarm.last_failure_reason = ""
 	for drone in swarm.drones:
 		drone.get_node("AIController3D").reset()
 	swarm.drones[0].get_node("AIController3D")._on_drone_collided(collider)
-	for drone in swarm.drones:
+	for index in range(swarm.drones.size()):
+		var drone = swarm.drones[index]
 		var controller: Node = drone.get_node("AIController3D")
-		if not is_equal_approx(controller.get_reward(), -magnitude) or not controller.get_done():
+		var expected := magnitude if index == 0 or (metric == "hit_teammate" and drone == collider) else 0.0
+		if not is_equal_approx(controller._get_failure_penalty(), expected) or not controller.get_done():
 			return false
 		if not controller.get_terminal_info()[metric]:
 			return false

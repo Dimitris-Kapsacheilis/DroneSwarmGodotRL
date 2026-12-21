@@ -10,9 +10,10 @@ extends Node3D
 @export var drone_clearance: float = 4.0
 
 var zones: Array[NoFlyZone] = []
+var rng := RandomNumberGenerator.new()
 
 func _ready() -> void:
-	randomize()
+	rng.randomize()
 	generate_random_zones()
 
 func reset_nfz() -> void:
@@ -48,8 +49,8 @@ func generate_random_zones() -> void:
 				var shrink_factor := 1.0 - (float(attempt) / float(max_attempts)) * 0.4
 				var dynamic_max := maxf(cur_min_size, cur_max_size * shrink_factor)
 				
-				var width := randf_range(cur_min_size, dynamic_max)
-				var height := randf_range(cur_min_size, dynamic_max)
+				var width := rng.randf_range(cur_min_size, dynamic_max)
+				var height := rng.randf_range(cur_min_size, dynamic_max)
 
 				var min_x := map_area.position.x + drone_clearance
 				var min_y := map_area.position.y + drone_clearance
@@ -59,8 +60,8 @@ func generate_random_zones() -> void:
 				if max_x < min_x or max_y < min_y:
 					continue
 
-				var pos_x := randf_range(min_x, max_x)
-				var pos_y := randf_range(min_y, max_y)
+				var pos_x := rng.randf_range(min_x, max_x)
+				var pos_y := rng.randf_range(min_y, max_y)
 
 				var candidate_rect := Rect2(pos_x, pos_y, width, height)
 				var clearance_rect := candidate_rect.grow(drone_clearance)

@@ -64,8 +64,10 @@ func _ready():
 
 
 func _initialize():
-	_get_agents()
 	args = _get_args()
+	if get_parent().has_method("configure_training_roster"):
+		get_parent().configure_training_roster(args)
+	_get_agents()
 	macro_actions = args.get("macro_actions", "false") == "true"
 	Engine.physics_ticks_per_second = _get_speedup() * 60
 	Engine.time_scale = _get_speedup() * 1.0
@@ -215,12 +217,16 @@ func _training_process():
 				if done[i]:
 					if agent.has_method("get_terminal_info"):
 						agent_info = agent.get_terminal_info()
+					if world.has_method("joint_metrics"):
+						agent_info.merge(world.joint_metrics())
 					agent_info["terminal_observation"] = obs[i]
 					agent_info["TimeLimit.truncated"] = truncated
 					agent_info["episode_timesteps"] = episode_timesteps
 					agent_info["simulated_seconds"] = episode_timesteps * action_repeat * Engine.time_scale / Engine.physics_ticks_per_second
 					if truncated:
 						agent_info["termination_reason"] = "Time limit"
+				if args.get("coverage_timing", "false") == "true" and world.has_method("coverage_timing_counts"):
+					agent_info["coverage_timing_counts"] = world.coverage_timing_counts()
 				if macro_actions:
 					agent_info["decision_ready"] = done[i] or agent.is_ready_for_decision()
 				info.append(agent_info)
@@ -532,7 +538,10 @@ func handle_message(message: Variant) -> void:
 			var returns = _call_method_on_agents(message["method"])
 			_send_dict_as_json_message({"type": "call", "returns": returns})
 		"action":
-			if macro_actions:
+			var world := get_parent()
+			if macro_actions and world.has_method("dispatch_adjacent_actions") and world.dispatch_adjacent_actions(agents_training, message["action"]):
+				pass
+			elif macro_actions:
 				for i in range(agents_training.size()):
 					if agents_training[i].is_ready_for_decision():
 						agents_training[i].set_action(message["action"][i])

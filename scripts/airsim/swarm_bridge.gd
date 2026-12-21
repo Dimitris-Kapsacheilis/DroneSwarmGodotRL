@@ -10,6 +10,8 @@ const MAX_MAP_STREAMS := 256
 
 var endpoint := DEFAULT_URL
 var roster_source: Callable
+var context_source: Callable
+var _trace_context_supported := false
 var status := "Connecting"
 var connected_drones := 0
 var acknowledged_frames := 0
@@ -94,6 +96,7 @@ func _disconnect(now: int) -> void:
 	_peer.close()
 	_peer = null
 	_known_ids.clear()
+	_trace_context_supported = false
 	_pending_type = ""
 	connected_drones = 0
 	acknowledged_waypoints = 0
@@ -110,9 +113,12 @@ func _send_state(now: int) -> void:
 	var ids: Array = drones.map(func(row: Dictionary): return row["id"])
 	var message_type := "roster" if ids != _known_ids else "state"
 	_seq += 1
-	if _peer.send_text(JSON.stringify({
+	var message := {
 		"version": 2, "type": message_type, "seq": _seq, "arena": arena_fingerprint, "drones": drones,
-	})) != OK:
+	}
+	if _trace_context_supported and context_source.is_valid():
+		message["context"] = context_source.call()
+	if _peer.send_text(JSON.stringify(message)) != OK:
 		_disconnect(now)
 		return
 	_known_ids = ids
@@ -130,6 +136,7 @@ func _handle_reply(data) -> void:
 			_peer.close()
 			return
 		_pending_type = ""
+		_trace_context_supported = "episode_context_v1" in data.get("capabilities", [])
 	elif data.get("type") == "error":
 		status = "AirSim error: " + str(data.get("detail", "unknown"))
 		_peer.close()
