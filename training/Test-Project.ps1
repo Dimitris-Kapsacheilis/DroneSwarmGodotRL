@@ -44,6 +44,7 @@ try {
     Invoke-GodotCheck forest_map -Headless
     Invoke-GodotCheck forest_suite -Headless
     Invoke-GodotCheck coverage_time_reward -Headless
+    Invoke-GodotCheck frontier_credit -Headless
     Invoke-GodotCheck sensor_occlusion -Headless
     Invoke-GodotCheck individual_penalties -Headless
     Invoke-GodotCheck shared_arena -Headless -UserArgs @('--airsim_shared_arena')

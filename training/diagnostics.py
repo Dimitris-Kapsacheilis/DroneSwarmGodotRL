@@ -19,9 +19,11 @@ EPISODE_STATE = (
     "patrol_team_heat_gain", "patrol_revisit_events", "patrol_revisited_pct",
 )
 JOINT_WORLD_METRICS = (
-    "joint_raw_conflicts", "joint_predicted_boxes", "joint_proposed_denials",
+    "joint_raw_conflicts", "joint_predicted_boxes", "joint_predicted_box_only",
+    "joint_denied_same_cell", "joint_denied_center", "joint_denied_box", "joint_denied_box_only",
+    "joint_denied_infeasible", "joint_observed_bumper_callbacks", "joint_proposed_denials",
     "joint_selected_moves", "joint_valid_requests", "joint_infeasible",
-    "joint_deadlocks", "joint_differences", "joint_minimum_distance",
+    "joint_deadlocks", "joint_differences", "joint_minimum_distance", "joint_ignored_transient_bumpers",
 )
 EPISODE_FIELDS = (
     "agent_transitions", "world", "episode", "scenario", "mission", "action_mode",

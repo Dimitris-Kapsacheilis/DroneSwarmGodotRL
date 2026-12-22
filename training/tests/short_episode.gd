@@ -8,6 +8,31 @@ class CollisionFixture extends Node:
 		if ticks % 3 == 0:
 			swarm.drones[1].global_position = swarm.drones[0].global_position
 
+class BumperSuccessFixture extends Node:
+	var scene: Node
+	var injected := false
+	var original_episode := -1
+	func _physics_process(_delta: float) -> void:
+		var sync = scene.get_node("Sync")
+		var swarm = scene.get_node("Swarm Controller")
+		if injected:
+			if swarm.episode_id != original_episode:
+				for drone in swarm.drones:
+					drone.get_node("AIController3D").coverage_threshold = 95.0
+			return
+		if not sync.connected or not sync.need_to_send_obs:
+			return
+		injected = true
+		original_episode = swarm.episode_id
+		var positions = [Vector3(5.5, 5.5, 5.5), Vector3(7.5, 5.5, 5.5), Vector3(20.5, 20.5, 20.5)]
+		for i in range(3):
+			var drone = swarm.drones[i]
+			drone.reset_flight_state(positions[i])
+			drone.get_node("AIController3D").coverage_threshold = 0.0
+			swarm._collision_positions[drone.get_instance_id()] = positions[i]
+		var navigator = swarm.drones[0].get_node("Navigator")
+		assert(navigator.start_direct_segment(Vector3i(6, 5, 5)))
+
 func _initialize() -> void:
 	_load_swarm.call_deferred()
 
@@ -48,6 +73,11 @@ func _load_swarm() -> void:
 	)
 	root.add_child(scene)
 	current_scene = scene
+	if "--bumper-success-fixture" in flags:
+		var fixture := BumperSuccessFixture.new()
+		fixture.scene = scene
+		fixture.process_physics_priority = -50
+		scene.add_child(fixture)
 	if "--collision-fixture" in flags:
 		var fixture := CollisionFixture.new()
 		fixture.swarm = swarm

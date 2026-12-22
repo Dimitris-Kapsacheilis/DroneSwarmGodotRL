@@ -2,6 +2,7 @@
 extends Node3D
 
 const Drone = preload("res://scripts/drone.gd")
+const JointGeometry = preload("res://scripts/adjacent_joint_geometry.gd")
 var rng = RandomNumberGenerator.new()
 
 @export var drone_packed_scene: PackedScene
@@ -21,6 +22,50 @@ var swarm_failed: bool = false
 var _collision_positions: Dictionary = {}
 var minimum_swept_separation := INF
 var collision_event: Dictionary = {}
+# Most recently completed synchronized motion interval, keyed by stable IDs.
+var _bumper_intervals: Dictionary = {}
+var ignored_transient_bumpers := 0
+var observed_bumper_callbacks := 0
+
+func _pair_key(first: int, second: int) -> String:
+	return "%d:%d" % [mini(first, second), maxi(first, second)]
+
+func _enforce_adjacent_contacts() -> bool:
+	var world := get_parent()
+	return world != null and world.get("adjacent_safety") == "enforce"
+
+func accepts_peer_bumper(first: Node3D, second: Node3D) -> bool:
+	if not _enforce_adjacent_contacts():
+		return true
+	observed_bumper_callbacks += 1
+	var key := _pair_key(first.drone_id, second.drone_id)
+	var interval: Dictionary = _bumper_intervals.get(key, {})
+	# Only filter a callback when the matching, recent interval is known.
+	if interval.is_empty() or Engine.get_physics_frames() - int(interval.frame) > 1:
+		return true
+	if not interval.box:
+		ignored_transient_bumpers += 1
+		return false
+	return true
+
+func _bumper_overlap(first: Node3D, second: Node3D, old_first: Vector3, old_second: Vector3) -> String:
+	var world := get_parent()
+	var coordinator = world.get("joint_coordinator") if world else null
+	if coordinator == null:
+		return "unsupported"
+	var first_shapes: Array = coordinator.shapes(first)
+	var second_shapes: Array = coordinator.shapes(second)
+	if first_shapes.is_empty() or second_shapes.is_empty():
+		return "unsupported"
+	for a: Dictionary in first_shapes:
+		for b: Dictionary in second_shapes:
+			if a.kind == "body" and b.kind == "body":
+				continue
+			if JointGeometry.swept_boxes(old_first + a.offset, first.global_position + a.offset, a.half,
+					old_second + b.offset, second.global_position + b.offset, b.half):
+				return "bumper-area" if a.kind == "bumper" and b.kind == "bumper" else "bumper-body"
+	return ""
+
 
 func record_collision(source: String, first: int, second: int = -1) -> void:
 	if collision_event.is_empty():
@@ -36,11 +81,20 @@ func _physics_process(_delta: float) -> void:
 		for j in range(i + 1, drones.size()):
 			var second = drones[j]
 			var relative: Vector3 = first.global_position - second.global_position
-			var old_relative: Vector3 = _collision_positions.get(first.get_instance_id(), first.global_position) - _collision_positions.get(second.get_instance_id(), second.global_position)
-			var closest := Geometry3D.get_closest_point_to_segment(Vector3.ZERO, old_relative, relative)
+			var old_first: Vector3 = _collision_positions.get(first.get_instance_id(), first.global_position)
+			var old_second: Vector3 = _collision_positions.get(second.get_instance_id(), second.global_position)
+			var closest := Geometry3D.get_closest_point_to_segment(Vector3.ZERO, old_first - old_second, relative)
 			minimum_swept_separation = minf(minimum_swept_separation, closest.length())
-			if grid_manager.world_to_grid(first.global_position) == grid_manager.world_to_grid(second.global_position) or closest.length() < 0.65:
-				record_collision("same-cell" if grid_manager.world_to_grid(first.global_position) == grid_manager.world_to_grid(second.global_position) else "swept-center", first.drone_id, second.drone_id)
+			var same_cell: bool = grid_manager.world_to_grid(first.global_position) == grid_manager.world_to_grid(second.global_position)
+			var box_source := ""
+			if _enforce_adjacent_contacts():
+				box_source = _bumper_overlap(first, second, old_first, old_second)
+				if box_source != "unsupported":
+					_bumper_intervals[_pair_key(first.drone_id, second.drone_id)] = {
+						"frame": Engine.get_physics_frames(), "box": not box_source.is_empty()}
+			if same_cell or closest.length() < 0.65 or (not box_source.is_empty() and box_source != "unsupported"):
+				var source := "same-cell" if same_cell else "swept-center" if closest.length() < 0.65 else box_source
+				record_collision(source, first.drone_id, second.drone_id)
 				first.get_node("AIController3D")._on_drone_collided(second)
 	for drone in drones:
 		_collision_positions[drone.get_instance_id()] = drone.global_position
@@ -111,6 +165,9 @@ func trigger_swarm_failure(reason: String = "", _agent_actions: int = -1) -> voi
 
 func reset_environment() -> void:
 	collision_event.clear()
+	_bumper_intervals.clear()
+	ignored_transient_bumpers = 0
+	observed_bumper_callbacks = 0
 	var world := get_parent()
 	if world and world.has_method("reset_joint_episode"):
 		world.reset_joint_episode()

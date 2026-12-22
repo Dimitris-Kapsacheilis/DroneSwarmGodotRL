@@ -71,6 +71,7 @@ ENV_OPTIONS = (
     "cone_length_voxels", "mpc_prediction_horizon", "mpc_execution_steps", "action_mode", "nfz_training",
     "drone_count", "graph_observations", "nfz_count",
     "route_seed", "coverage_timing", "adjacent_safety", "joint_trace_limit",
+    "coordinated_frontiers", "individual_discovery_fraction",
     "patrol_revisit_seconds", *PATROL_REWARD_OPTIONS,
 )
 
@@ -132,6 +133,8 @@ def add_geometry_options(parser):
     parser.add_argument("--route_seed", type=int, help="Independent seed for following and formation routes.")
     parser.add_argument("--drone_count", type=int, choices=range(1, 7), help="Fixed roster size for this world.")
     parser.add_argument("--graph_observations", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--coordinated_frontiers", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--individual_discovery_fraction", type=float, default=None)
     parser.add_argument("--adjacent_safety", choices=("legacy", "shadow", "enforce"), default=None)
     parser.add_argument("--action_mode", choices=("trajectory", "local_step", *CATEGORICAL_MODES),
                         help="Trajectory (default), relative XYZ, discrete moves, bounded routes, or adjacent26 one-voxel moves.")
@@ -521,6 +524,8 @@ def main() -> None:
         value = getattr(args, key)
         if value is not None and (not math.isfinite(value) or value < 0):
             parser.error(f"--{key} must be finite and nonnegative")
+    if args.individual_discovery_fraction is not None and not 0 <= args.individual_discovery_fraction <= 1:
+        parser.error("--individual_discovery_fraction must be between 0 and 1")
     if args.battery_seconds == 0:
         parser.error("--battery_seconds must be positive")
     if args.teammate_collision_penalty is not None and (

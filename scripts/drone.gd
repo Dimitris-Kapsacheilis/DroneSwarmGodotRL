@@ -76,6 +76,8 @@ func _ready() -> void:
 func _on_bumper_body_entered(body: Node) -> void:
 	if body == self or is_ancestor_of(body):
 		return
+	if body is Drone and is_instance_valid(swarm_controller) and not swarm_controller.accepts_peer_bumper(self, body):
+		return
 	last_collision_source = "bumper-body"
 	collided.emit(body)
 
@@ -84,6 +86,8 @@ func _on_bumper_area_entered(area: Area3D) -> void:
 		return
 	var other_drone = area.get_parent()
 	if is_instance_valid(other_drone) and other_drone != self:
+		if other_drone is Drone and is_instance_valid(swarm_controller) and not swarm_controller.accepts_peer_bumper(self, other_drone):
+			return
 		last_collision_source = "bumper-area"
 		collided.emit(other_drone)
 

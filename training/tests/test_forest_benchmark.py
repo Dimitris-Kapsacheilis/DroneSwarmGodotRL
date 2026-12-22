@@ -10,7 +10,8 @@ from forest_benchmark import write_report
 
 class ForestBenchmarkTest(unittest.TestCase):
     def test_manifest(self):
-        suite = json.loads((Path(__file__).resolve().parents[1] / "experiments/forest_coverage_100_v1.json").read_text())
+        suite = json.loads((Path(__file__).resolve().parents[1] / "experiments/forest_coverage_100_v2.json").read_text())
+        self.assertEqual(suite["max_episode_timesteps"], 12000)
         profiles = suite["profiles"]
         self.assertEqual([p["id"] for p in profiles], list(range(100)))
         self.assertEqual([p["seed"] for p in profiles], list(range(8000000, 8000100)))
@@ -27,6 +28,9 @@ class ForestBenchmarkTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             write_report(Path(directory), {"profiles": profiles}, totals, [("A", "a"), ("B", "b")])
             self.assertIn("| 1 | B | 60.00%", (Path(directory) / "forest_report.md").read_text())
+            self.assertIn("same 2 maps", (Path(directory) / "forest_report.md").read_text())
+            with self.assertRaises(ValueError):
+                write_report(Path(directory), {"profiles": profiles}, {("forest", "a"): rows + [rows[0]]}, [("A", "a")])
             better[0]["layout_hash"] = "different"
             with self.assertRaises(ValueError):
                 write_report(Path(directory), {"profiles": profiles}, totals, [("A", "a"), ("B", "b")])

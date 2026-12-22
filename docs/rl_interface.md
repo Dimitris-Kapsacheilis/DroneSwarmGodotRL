@@ -96,8 +96,18 @@ Valid denied requests age until served or replaced by a hold or invalid request.
 
 Safety mode and geometry version are recorded separately from the observation schema. Missing checkpoint metadata means legacy. Training resume requires matching dynamics. Frozen evaluation can explicitly select a different mode and records both modes.
 
-### Physics callback timing checks
+### Teammate contact and callback timing
 
-The headless physics fixture exercises common-target requests, a stationary peer, vertical separation, crossing YZ diagonals after shared motion, a residual corner move, a vertical convoy and a three-way conflict. It also reproduces an X-axis convoy whose synchronized centers remain two units apart yet receive a bumper callback. Physical callbacks remain enabled and that convoy currently terminates. This is an unresolved limitation of the current motion and callback integration.
+In enforced adjacent26, the swarm checks synchronized bumper–bumper and bumper–body paths after Navigator movement and before Sync collects rewards. A box contact terminates the episode even when centers remain in different voxels. This gives collision precedence over coverage success on that transition. The geometry is conservative and counts touching within 0.00001 units.
 
-In the passive approach fixture, a monitor at Sync's physics priority sees no failure on the movement frame and sees the bumper event on the following frame. Terminal capture and reset preserve an already received event, but a connected simultaneous coverage success and delayed bumper callback has not been verified. A callback arriving after Sync has captured and reset an episode could be attributed incorrectly or missed. Do not treat the current collision-source metrics as a complete audit of simultaneous success.
+Godot's peer bumper callbacks remain connected. If a callback corresponds to a recent synchronized interval with no box contact, it is classified as a transient callback and counted as joint_ignored_transient_bumpers. Unknown or unsupported intervals fall back to the callback. Obstacle callbacks are unchanged. Reset clears the interval history and the counter. This behavior applies to enforce, while legacy and shadow retain their existing callback behavior.
+
+The enforced contact semantics use geometry version adjacent_joint_boxes_v2. They change episode outcomes while leaving observations, actions and tick timing unchanged. Existing v1 enforced checkpoints require an explicit cross-mode frozen evaluation and cannot be resumed as v2 training without matching dynamics.
+
+The X-axis convoy fixture checks that a transient callback does not end a safe convoy. A connected Godot/Python fixture forces a bumper overlap on a coverage-success frame and verifies collision attribution, individual penalties, terminal observation and the next reset episode. These checks cover the supported axis-aligned local scene and do not establish a general collision-free guarantee.
+
+The joint diagnostics record overlapping denial causes. For each denied request, the coordinator adds that request to the selected set and checks whether it would cause a same-cell, swept-center or box conflict. More than one cause can apply to one denial. Box-only denials have no same-cell or center conflict in that checked set. Infeasible denials are counted separately when no safe selected set exists.
+
+The raw predicted box-only metric counts pair-interval predictions that have a box conflict without a same-cell or center conflict. The observed bumper callback counter counts peer callbacks received before terminal capture, including those classified as transient. These counts have different units and are not matched individual events. Physical callbacks can arrive after terminal capture, so the callback count is not a complete record of every contact.
+
+The bounded joint trace records request classification, decision mask, selected paths as numeric coordinates, denial causes, and subsequent measured positions, displacements and velocities. Trace collection is optional and off by default. Predictions and diagnostic checks do not change PPO's sampled request.

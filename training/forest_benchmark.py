@@ -10,7 +10,7 @@ def write_report(directory, suite, totals, trials):
     reference = totals["forest", trials[0][1]]
     for _, key in trials:
         rows = totals["forest", key]
-        if {r["seed"] for r in rows} != set(profiles):
+        if len(rows) != len(profiles) or {r["seed"] for r in rows} != set(profiles):
             raise ValueError("Forest suite is incomplete")
         paired_rows(rows, reference)
     ranked = sorted(trials, key=lambda t: (
@@ -18,7 +18,7 @@ def write_report(directory, suite, totals, trials):
         sum(bool(r["hit_teammate"] or r["hit_obstacle"]) for r in totals["forest", t[1]]),
     ))
     lines = ["# Forest coverage benchmark", "",
-             "Ranked by mean final coverage across the same 100 maps. Collision rate is the fraction of episodes with a collision.", "",
+             f"Ranked by mean final coverage across the same {len(profiles)} maps. Collision rate is the fraction of episodes with a collision.", "",
              "| Rank | Policy | Coverage | Success | Obstacle collision | Teammate collision | Mean drone return |",
              "|---:|---|---:|---:|---:|---:|---:|"]
     for rank, (label, key) in enumerate(ranked, 1):

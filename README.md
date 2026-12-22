@@ -75,3 +75,6 @@ See [route missions](docs/route_missions.md) for following and formation setting
 ### Joint safety options
 
 Forest coverage training and evaluation accept `-AdjacentSafety legacy|shadow|enforce`. The default is legacy. See the [RL interface](docs/rl_interface.md#adjacent26-joint-safety) for transition semantics and the [benchmark protocol](docs/benchmark_protocol.md#adjacent26-coverage-diagnostics) for serial frozen-policy evaluation.
+
+
+The enforced adjacent26 contact check uses synchronized bumper geometry before terminal capture. See [the RL interface](docs/rl_interface.md#teammate-contact-and-callback-timing) for callback handling and checkpoint compatibility.

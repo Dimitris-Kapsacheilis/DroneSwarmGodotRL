@@ -1,0 +1,710 @@
+{
+  "version": 2,
+  "name": "forest_coverage_100_v2",
+  "mission": "coverage",
+  "nfz_count": 0,
+  "max_episode_timesteps": 12000,
+  "action_repeat": 1,
+  "profiles": [
+    {
+      "id": 0,
+      "seed": 8000000,
+      "trees": 8,
+      "height": "very short",
+      "width": "thin"
+    },
+    {
+      "id": 1,
+      "seed": 8000001,
+      "trees": 8,
+      "height": "very short",
+      "width": "small"
+    },
+    {
+      "id": 2,
+      "seed": 8000002,
+      "trees": 8,
+      "height": "very short",
+      "width": "wide"
+    },
+    {
+      "id": 3,
+      "seed": 8000003,
+      "trees": 8,
+      "height": "very short",
+      "width": "very wide"
+    },
+    {
+      "id": 4,
+      "seed": 8000004,
+      "trees": 8,
+      "height": "short",
+      "width": "thin"
+    },
+    {
+      "id": 5,
+      "seed": 8000005,
+      "trees": 8,
+      "height": "short",
+      "width": "small"
+    },
+    {
+      "id": 6,
+      "seed": 8000006,
+      "trees": 8,
+      "height": "short",
+      "width": "wide"
+    },
+    {
+      "id": 7,
+      "seed": 8000007,
+      "trees": 8,
+      "height": "short",
+      "width": "very wide"
+    },
+    {
+      "id": 8,
+      "seed": 8000008,
+      "trees": 8,
+      "height": "medium",
+      "width": "thin"
+    },
+    {
+      "id": 9,
+      "seed": 8000009,
+      "trees": 8,
+      "height": "medium",
+      "width": "small"
+    },
+    {
+      "id": 10,
+      "seed": 8000010,
+      "trees": 8,
+      "height": "medium",
+      "width": "wide"
+    },
+    {
+      "id": 11,
+      "seed": 8000011,
+      "trees": 8,
+      "height": "medium",
+      "width": "very wide"
+    },
+    {
+      "id": 12,
+      "seed": 8000012,
+      "trees": 8,
+      "height": "tall",
+      "width": "thin"
+    },
+    {
+      "id": 13,
+      "seed": 8000013,
+      "trees": 8,
+      "height": "tall",
+      "width": "small"
+    },
+    {
+      "id": 14,
+      "seed": 8000014,
+      "trees": 8,
+      "height": "tall",
+      "width": "wide"
+    },
+    {
+      "id": 15,
+      "seed": 8000015,
+      "trees": 8,
+      "height": "tall",
+      "width": "very wide"
+    },
+    {
+      "id": 16,
+      "seed": 8000016,
+      "trees": 8,
+      "height": "very tall",
+      "width": "thin"
+    },
+    {
+      "id": 17,
+      "seed": 8000017,
+      "trees": 8,
+      "height": "very tall",
+      "width": "small"
+    },
+    {
+      "id": 18,
+      "seed": 8000018,
+      "trees": 8,
+      "height": "very tall",
+      "width": "wide"
+    },
+    {
+      "id": 19,
+      "seed": 8000019,
+      "trees": 8,
+      "height": "very tall",
+      "width": "very wide"
+    },
+    {
+      "id": 20,
+      "seed": 8000020,
+      "trees": 20,
+      "height": "very short",
+      "width": "thin"
+    },
+    {
+      "id": 21,
+      "seed": 8000021,
+      "trees": 20,
+      "height": "very short",
+      "width": "small"
+    },
+    {
+      "id": 22,
+      "seed": 8000022,
+      "trees": 20,
+      "height": "very short",
+      "width": "wide"
+    },
+    {
+      "id": 23,
+      "seed": 8000023,
+      "trees": 20,
+      "height": "very short",
+      "width": "very wide"
+    },
+    {
+      "id": 24,
+      "seed": 8000024,
+      "trees": 20,
+      "height": "short",
+      "width": "thin"
+    },
+    {
+      "id": 25,
+      "seed": 8000025,
+      "trees": 20,
+      "height": "short",
+      "width": "small"
+    },
+    {
+      "id": 26,
+      "seed": 8000026,
+      "trees": 20,
+      "height": "short",
+      "width": "wide"
+    },
+    {
+      "id": 27,
+      "seed": 8000027,
+      "trees": 20,
+      "height": "short",
+      "width": "very wide"
+    },
+    {
+      "id": 28,
+      "seed": 8000028,
+      "trees": 20,
+      "height": "medium",
+      "width": "thin"
+    },
+    {
+      "id": 29,
+      "seed": 8000029,
+      "trees": 20,
+      "height": "medium",
+      "width": "small"
+    },
+    {
+      "id": 30,
+      "seed": 8000030,
+      "trees": 20,
+      "height": "medium",
+      "width": "wide"
+    },
+    {
+      "id": 31,
+      "seed": 8000031,
+      "trees": 20,
+      "height": "medium",
+      "width": "very wide"
+    },
+    {
+      "id": 32,
+      "seed": 8000032,
+      "trees": 20,
+      "height": "tall",
+      "width": "thin"
+    },
+    {
+      "id": 33,
+      "seed": 8000033,
+      "trees": 20,
+      "height": "tall",
+      "width": "small"
+    },
+    {
+      "id": 34,
+      "seed": 8000034,
+      "trees": 20,
+      "height": "tall",
+      "width": "wide"
+    },
+    {
+      "id": 35,
+      "seed": 8000035,
+      "trees": 20,
+      "height": "tall",
+      "width": "very wide"
+    },
+    {
+      "id": 36,
+      "seed": 8000036,
+      "trees": 20,
+      "height": "very tall",
+      "width": "thin"
+    },
+    {
+      "id": 37,
+      "seed": 8000037,
+      "trees": 20,
+      "height": "very tall",
+      "width": "small"
+    },
+    {
+      "id": 38,
+      "seed": 8000038,
+      "trees": 20,
+      "height": "very tall",
+      "width": "wide"
+    },
+    {
+      "id": 39,
+      "seed": 8000039,
+      "trees": 20,
+      "height": "very tall",
+      "width": "very wide"
+    },
+    {
+      "id": 40,
+      "seed": 8000040,
+      "trees": 35,
+      "height": "very short",
+      "width": "thin"
+    },
+    {
+      "id": 41,
+      "seed": 8000041,
+      "trees": 35,
+      "height": "very short",
+      "width": "small"
+    },
+    {
+      "id": 42,
+      "seed": 8000042,
+      "trees": 35,
+      "height": "very short",
+      "width": "wide"
+    },
+    {
+      "id": 43,
+      "seed": 8000043,
+      "trees": 35,
+      "height": "very short",
+      "width": "very wide"
+    },
+    {
+      "id": 44,
+      "seed": 8000044,
+      "trees": 35,
+      "height": "short",
+      "width": "thin"
+    },
+    {
+      "id": 45,
+      "seed": 8000045,
+      "trees": 35,
+      "height": "short",
+      "width": "small"
+    },
+    {
+      "id": 46,
+      "seed": 8000046,
+      "trees": 35,
+      "height": "short",
+      "width": "wide"
+    },
+    {
+      "id": 47,
+      "seed": 8000047,
+      "trees": 35,
+      "height": "short",
+      "width": "very wide"
+    },
+    {
+      "id": 48,
+      "seed": 8000048,
+      "trees": 35,
+      "height": "medium",
+      "width": "thin"
+    },
+    {
+      "id": 49,
+      "seed": 8000049,
+      "trees": 35,
+      "height": "medium",
+      "width": "small"
+    },
+    {
+      "id": 50,
+      "seed": 8000050,
+      "trees": 35,
+      "height": "medium",
+      "width": "wide"
+    },
+    {
+      "id": 51,
+      "seed": 8000051,
+      "trees": 35,
+      "height": "medium",
+      "width": "very wide"
+    },
+    {
+      "id": 52,
+      "seed": 8000052,
+      "trees": 35,
+      "height": "tall",
+      "width": "thin"
+    },
+    {
+      "id": 53,
+      "seed": 8000053,
+      "trees": 35,
+      "height": "tall",
+      "width": "small"
+    },
+    {
+      "id": 54,
+      "seed": 8000054,
+      "trees": 35,
+      "height": "tall",
+      "width": "wide"
+    },
+    {
+      "id": 55,
+      "seed": 8000055,
+      "trees": 35,
+      "height": "tall",
+      "width": "very wide"
+    },
+    {
+      "id": 56,
+      "seed": 8000056,
+      "trees": 35,
+      "height": "very tall",
+      "width": "thin"
+    },
+    {
+      "id": 57,
+      "seed": 8000057,
+      "trees": 35,
+      "height": "very tall",
+      "width": "small"
+    },
+    {
+      "id": 58,
+      "seed": 8000058,
+      "trees": 35,
+      "height": "very tall",
+      "width": "wide"
+    },
+    {
+      "id": 59,
+      "seed": 8000059,
+      "trees": 35,
+      "height": "very tall",
+      "width": "very wide"
+    },
+    {
+      "id": 60,
+      "seed": 8000060,
+      "trees": 55,
+      "height": "very short",
+      "width": "thin"
+    },
+    {
+      "id": 61,
+      "seed": 8000061,
+      "trees": 55,
+      "height": "very short",
+      "width": "small"
+    },
+    {
+      "id": 62,
+      "seed": 8000062,
+      "trees": 55,
+      "height": "very short",
+      "width": "wide"
+    },
+    {
+      "id": 63,
+      "seed": 8000063,
+      "trees": 55,
+      "height": "very short",
+      "width": "very wide"
+    },
+    {
+      "id": 64,
+      "seed": 8000064,
+      "trees": 55,
+      "height": "short",
+      "width": "thin"
+    },
+    {
+      "id": 65,
+      "seed": 8000065,
+      "trees": 55,
+      "height": "short",
+      "width": "small"
+    },
+    {
+      "id": 66,
+      "seed": 8000066,
+      "trees": 55,
+      "height": "short",
+      "width": "wide"
+    },
+    {
+      "id": 67,
+      "seed": 8000067,
+      "trees": 55,
+      "height": "short",
+      "width": "very wide"
+    },
+    {
+      "id": 68,
+      "seed": 8000068,
+      "trees": 55,
+      "height": "medium",
+      "width": "thin"
+    },
+    {
+      "id": 69,
+      "seed": 8000069,
+      "trees": 55,
+      "height": "medium",
+      "width": "small"
+    },
+    {
+      "id": 70,
+      "seed": 8000070,
+      "trees": 55,
+      "height": "medium",
+      "width": "wide"
+    },
+    {
+      "id": 71,
+      "seed": 8000071,
+      "trees": 55,
+      "height": "medium",
+      "width": "very wide"
+    },
+    {
+      "id": 72,
+      "seed": 8000072,
+      "trees": 55,
+      "height": "tall",
+      "width": "thin"
+    },
+    {
+      "id": 73,
+      "seed": 8000073,
+      "trees": 55,
+      "height": "tall",
+      "width": "small"
+    },
+    {
+      "id": 74,
+      "seed": 8000074,
+      "trees": 55,
+      "height": "tall",
+      "width": "wide"
+    },
+    {
+      "id": 75,
+      "seed": 8000075,
+      "trees": 55,
+      "height": "tall",
+      "width": "very wide"
+    },
+    {
+      "id": 76,
+      "seed": 8000076,
+      "trees": 55,
+      "height": "very tall",
+      "width": "thin"
+    },
+    {
+      "id": 77,
+      "seed": 8000077,
+      "trees": 55,
+      "height": "very tall",
+      "width": "small"
+    },
+    {
+      "id": 78,
+      "seed": 8000078,
+      "trees": 55,
+      "height": "very tall",
+      "width": "wide"
+    },
+    {
+      "id": 79,
+      "seed": 8000079,
+      "trees": 55,
+      "height": "very tall",
+      "width": "very wide"
+    },
+    {
+      "id": 80,
+      "seed": 8000080,
+      "trees": 80,
+      "height": "very short",
+      "width": "thin"
+    },
+    {
+      "id": 81,
+      "seed": 8000081,
+      "trees": 80,
+      "height": "very short",
+      "width": "small"
+    },
+    {
+      "id": 82,
+      "seed": 8000082,
+      "trees": 80,
+      "height": "very short",
+      "width": "wide"
+    },
+    {
+      "id": 83,
+      "seed": 8000083,
+      "trees": 80,
+      "height": "very short",
+      "width": "very wide"
+    },
+    {
+      "id": 84,
+      "seed": 8000084,
+      "trees": 80,
+      "height": "short",
+      "width": "thin"
+    },
+    {
+      "id": 85,
+      "seed": 8000085,
+      "trees": 80,
+      "height": "short",
+      "width": "small"
+    },
+    {
+      "id": 86,
+      "seed": 8000086,
+      "trees": 80,
+      "height": "short",
+      "width": "wide"
+    },
+    {
+      "id": 87,
+      "seed": 8000087,
+      "trees": 80,
+      "height": "short",
+      "width": "very wide"
+    },
+    {
+      "id": 88,
+      "seed": 8000088,
+      "trees": 80,
+      "height": "medium",
+      "width": "thin"
+    },
+    {
+      "id": 89,
+      "seed": 8000089,
+      "trees": 80,
+      "height": "medium",
+      "width": "small"
+    },
+    {
+      "id": 90,
+      "seed": 8000090,
+      "trees": 80,
+      "height": "medium",
+      "width": "wide"
+    },
+    {
+      "id": 91,
+      "seed": 8000091,
+      "trees": 80,
+      "height": "medium",
+      "width": "very wide"
+    },
+    {
+      "id": 92,
+      "seed": 8000092,
+      "trees": 80,
+      "height": "tall",
+      "width": "thin"
+    },
+    {
+      "id": 93,
+      "seed": 8000093,
+      "trees": 80,
+      "height": "tall",
+      "width": "small"
+    },
+    {
+      "id": 94,
+      "seed": 8000094,
+      "trees": 80,
+      "height": "tall",
+      "width": "wide"
+    },
+    {
+      "id": 95,
+      "seed": 8000095,
+      "trees": 80,
+      "height": "tall",
+      "width": "very wide"
+    },
+    {
+      "id": 96,
+      "seed": 8000096,
+      "trees": 80,
+      "height": "very tall",
+      "width": "thin"
+    },
+    {
+      "id": 97,
+      "seed": 8000097,
+      "trees": 80,
+      "height": "very tall",
+      "width": "small"
+    },
+    {
+      "id": 98,
+      "seed": 8000098,
+      "trees": 80,
+      "height": "very tall",
+      "width": "wide"
+    },
+    {
+      "id": 99,
+      "seed": 8000099,
+      "trees": 80,
+      "height": "very tall",
+      "width": "very wide"
+    }
+  ]
+}

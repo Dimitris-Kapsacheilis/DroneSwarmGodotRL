@@ -96,7 +96,7 @@ def paired_statistics(rows, reference, metric, tolerance=1e-6):
 
 
 def comparison_pairs(trials, totals, scenario):
-    references = [item for item in trials if item[0] in ("idle", "random", "sweep", "heuristic", "reference")]
+    references = [item for item in trials if item[0] in ("idle", "random", "sweep", "boustrophedon", "heuristic", "reference")]
     checkpoints = [item for item in trials if item not in references]
     checkpoints.sort(key=lambda item: totals[scenario, item[1]][0].get("checkpoint_decisions", 0))
     pairs = [(candidate, reference) for candidate in checkpoints for reference in references]

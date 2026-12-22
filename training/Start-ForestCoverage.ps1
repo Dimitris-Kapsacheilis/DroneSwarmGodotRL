@@ -1,6 +1,9 @@
 [CmdletBinding()]
 param(
     [ValidateSet('legacy', 'shadow', 'enforce')][string]$AdjacentSafety,
+    [switch]$CoordinatedFrontiers,
+    [ValidateRange(0.0, 1.0)][double]$IndividualDiscoveryFraction = 0.0,
+    [string]$ExperimentName = 'forest_coverage_block',
     [ValidateRange(1, 2147483647)][int]$Steps = 10000000,
     [ValidateRange(1, 64)][int]$Parallel = 32,
     [ValidateRange(0, 1000000)][double]$CollisionPenalty = 5000,
@@ -34,7 +37,12 @@ try {
     $batterySeconds = ($BatteryTicks / 60.0).ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)
     $safetyArgs = @()
     if ($AdjacentSafety) { $safetyArgs = @('--adjacent_safety', $AdjacentSafety) }
-    & $python -u training/train_sb3.py @safetyArgs --godot_path $GodotPath --scenario forest --mission coverage `
+    $coordinationArgs = @()
+    if ($CoordinatedFrontiers) { $coordinationArgs += '--coordinated_frontiers' }
+    if ($PSBoundParameters.ContainsKey('IndividualDiscoveryFraction')) {
+        $coordinationArgs += @('--individual_discovery_fraction', $IndividualDiscoveryFraction.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture))
+    }
+    & $python -u training/train_sb3.py @safetyArgs @coordinationArgs --godot_path $GodotPath --scenario forest --mission coverage `
         --action_mode adjacent26 --nfz_training block --nfz_count $NfzCount --ppo_preset small `
         --collision_penalty $CollisionPenalty.ToString([System.Globalization.CultureInfo]::InvariantCulture) `
         --completion_bonus $CompletionBonus.ToString([System.Globalization.CultureInfo]::InvariantCulture) `
@@ -42,7 +50,7 @@ try {
         --coverage_time_coefficient $CoverageTimeCoefficient.ToString([System.Globalization.CultureInfo]::InvariantCulture) `
         --coverage_speed_bonus $CoverageSpeedBonus.ToString([System.Globalization.CultureInfo]::InvariantCulture) `
         --macro_actions --n_parallel $Parallel --speedup $Speedup --device $Device --max_episode_timesteps $EpisodeTicks --battery_seconds $batterySeconds `
-        --seed $Seed --port $Port --timesteps $Steps --experiment_name forest_coverage_block --render_count $RenderCount
+        --seed $Seed --port $Port --timesteps $Steps --experiment_name $ExperimentName --render_count $RenderCount
     $code = $LASTEXITCODE
 } finally {
     Pop-Location

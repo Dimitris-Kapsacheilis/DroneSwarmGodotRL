@@ -1,5 +1,18 @@
 # Training Setup
 
+## Live coverage viewer
+
+Switch between Boustrophedon, deterministic PPO, sampled PPO and random actions while the rendered Godot scene runs. A separate controls window provides pause and reset. Switching preserves the current scene and coverage. Reset starts the same map again. Closing the controls window ends the session. The viewer performs inference only and does not write benchmark results or train a model.
+
+```powershell
+$run = 'training/runs/forest_coverage_block_20261217_182729_3bce5f'
+& .\.venv\Scripts\python.exe training/debug_viewer.py `
+  --run $run --model "$run/best_model.zip" `
+  --godot_path "$env:USERPROFILE\Documents\godot.exe" --seed 8000010
+```
+
+The viewer requires an adjacent26 coverage checkpoint. Use `--speedup 4` for faster simulation or `--policy_seed` to change the random seed. Reset for a fresh visual comparison.
+
 See [First Patrol Run](first_patrol_run.md) for a complete PowerShell workflow and a paired comparison against the stationary reference.
 
 ## Launch And Record
@@ -117,3 +130,26 @@ Macro PPO closes each drone's rollout at its own decision boundary. After reachi
 ### Adjacent26 safety
 
 Use `-AdjacentSafety shadow` on `Start-ForestCoverage.ps1` to observe joint conflicts. Use `-AdjacentSafety enforce` to change execution dynamics. Resume requires the same safety mode as the checkpoint. For frozen cross-mode evaluation use `Test-ForestCoverage.ps1 -AdjacentSafety enforce` with an explicit run and checkpoint. The Python evaluator also supports `--joint_trace_limit` and `--policy_seed`. See the [benchmark protocol](benchmark_protocol.md#adjacent26-coverage-diagnostics).
+
+The adjacent26 coordinator now carries decoded requests through arbitration to dispatch. The bounded trace uses numeric paths and records the selected action and applicable denial causes. Denial cause counts can overlap. Box-only predictions and received bumper callbacks are reported separately because they represent different events.
+
+
+## Coordinated coverage training
+
+Use `Start-ForestCoverage.ps1` with `-AdjacentSafety enforce -CoordinatedFrontiers
+-IndividualDiscoveryFraction 0.4 -ExperimentName forest_coordinated` to train a
+fresh policy. Keep the existing checkpoint for paired evaluation. The launcher
+uses the usual forest defaults unless overridden.
+
+Frontier coordination greedily assigns separate boundary cells to drones and
+puts each assigned target first in its existing frontier observation. Targets
+are recomputed per physics frame. The assignment uses Euclidean distance and
+a three-cell separation, so a drone can lack an assignment when few frontiers
+remain. Individual discovery credit splits overlapping new sensor discoveries
+equally among observers. A fraction of 0.4 mixes 60% shared credit with 40%
+individual credit, scaled by swarm size to preserve aggregate reward.
+Joint safety enforcement uses the existing adjacent26 swept-volume coordinator.
+These options change training behavior and are recorded in the checkpoint
+contract. Start a new run for this configuration and evaluate against the
+unchanged baseline on matched held-out seeds. Safety enforcement does not
+guarantee zero collisions in deployment.

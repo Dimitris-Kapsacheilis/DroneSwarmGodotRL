@@ -647,21 +647,22 @@ func adjacent_proposal(action) -> Dictionary:
 	var values := _extract_action_values(action)
 	var start: Vector3 = drone.global_position
 	if values.size() != 1 or values[0] != floor(values[0]) or values[0] < 0 or values[0] > 26:
-		return {"valid": false, "start": start}
+		return {"valid": false, "start": start, "values": values, "reason": "malformed"}
 	var index := int(values[0])
 	var cell := _get_current_grid_pos()
 	var target := cell + _adjacent_offset(index)
 	if target == cell:
-		return {"valid": true, "hold": true, "start": start}
+		return {"valid": true, "hold": true, "start": start, "values": values, "reason": "hold"}
 	if grid_manager.trace_direct_cells(cell, target, penalize_nfz_entry_in_simulation).is_empty():
-		return {"valid": false, "start": start}
+		return {"valid": false, "start": start, "values": values, "reason": "static"}
 	var end: Vector3 = grid_manager.grid_to_world(target)
 	var obstacle_margin := _evaluate_dynamic_clearance(start, end, 0, _get_obstacles(), [])
 	var legacy_margin := _evaluate_dynamic_clearance(start, end, 0, _get_obstacles(), _get_teammates())
 	return {"valid": obstacle_margin.y >= 0.0, "hold": false, "start": start,
-		"end": end, "legacy_valid": legacy_margin.y >= 0.0}
+		"end": end, "legacy_valid": legacy_margin.y >= 0.0, "values": values,
+		"reason": "move" if obstacle_margin.y >= 0.0 else "obstacle"}
 
-func set_action(action) -> void:
+func set_action(action, decoded_values = null) -> void:
 	if done or needs_reset or (is_instance_valid(swarm_controller) and swarm_controller.swarm_failed):
 		return
 
@@ -699,7 +700,11 @@ func set_action(action) -> void:
 		_plan_and_execute_mpc_trajectory(proposal)
 		return
 
-	var values: Array[float] = _extract_action_values(action)
+	var values: Array[float] = []
+	if decoded_values == null:
+		values = _extract_action_values(action)
+	else:
+		values.assign(decoded_values)
 	var action_count := _categorical_action_count()
 	var mpc_action_size := 1 if action_count > 0 else 3
 
@@ -1109,6 +1114,13 @@ func get_obs() -> Dictionary:
 		max_tracked_frontiers, pos
 	)
 
+	if grid_manager.coordinated_frontiers and not grid_manager.is_patrol() and not grid_manager.is_route_mission():
+		var assigned: Vector3 = grid_manager.assigned_frontier(drone.drone_id)
+		if assigned.is_finite():
+			centroids.erase(assigned)
+			centroids.push_front(assigned)
+			if centroids.size() > max_tracked_frontiers:
+				centroids.pop_back()
 	cached_centroids = centroids
 
 	for i in range(max_tracked_frontiers):
@@ -1628,9 +1640,15 @@ func _mission_reward() -> float:
 	var current_voxels := grid_manager.visited_cells.size()
 	var discoveries := maxi(0, current_voxels - previous_discovered_voxels)
 	previous_discovered_voxels = current_voxels
-	var scan_reward := discoveries * voxel_reward_weight
+	var credited: float = float(discoveries)
+	if grid_manager.individual_discovery_fraction > 0.0:
+		var fraction: float = grid_manager.individual_discovery_fraction
+		var individual: float = grid_manager.take_discovery_credit(drone.drone_id)
+		var count: int = get_tree().get_nodes_in_group("drones").size()
+		credited = (1.0 - fraction) * discoveries + fraction * individual * count
+	var scan_reward := credited * voxel_reward_weight
 	if coverage_reward_total >= 0.0:
-		scan_reward = coverage_reward_total * float(discoveries) / maxi(1, grid_manager.total_traversable_cells)
+		scan_reward = coverage_reward_total * credited / maxi(1, grid_manager.total_traversable_cells)
 	var rejected := _invalid_move_penalized
 	_invalid_move_penalized = false
 	if rejected:
@@ -1996,7 +2014,9 @@ func get_run_settings() -> Dictionary:
 	return {
 		"observation_schema": schema,
 		"adjacent_safety": adjacent_safety,
-		"adjacent_geometry_version": "adjacent_joint_boxes_v1" if adjacent_safety != "legacy" else "legacy",
+		"coordinated_frontiers": grid_manager.coordinated_frontiers,
+		"individual_discovery_fraction": grid_manager.individual_discovery_fraction,
+		"adjacent_geometry_version": "adjacent_joint_boxes_v2" if adjacent_safety == "enforce" else ("adjacent_joint_boxes_v1" if adjacent_safety == "shadow" else "legacy"),
 		"mission_parameters": grid_manager.route_mission.settings() if grid_manager.route_mission else {},
 		"mission_seed": grid_manager.mission_seed,
 		"observation_distance_scale": max_distance_reference,
@@ -2022,6 +2042,7 @@ func get_run_settings() -> Dictionary:
 		"patrol_revisit_reward_weight": patrol_revisit_reward_weight,
 		"patrol_revisit_seconds": grid_manager.patrol_heat.revisit_seconds,
 		"directional_obs_offset": 8 + max_tracked_frontiers * 3 + max_tracked_nfz * 3 + max_tracked_obstacles * 8 + max_tracked_teammates * 8,
+		"max_tracked_frontiers": max_tracked_frontiers,
 		"route_stride_cells": ROUTE_STRIDE,
 		"patrol_invalid_move_penalty": patrol_invalid_move_penalty,
 		"nfz_violation_penalty": nfz_violation_penalty,

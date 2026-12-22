@@ -2,6 +2,8 @@ import argparse
 import csv
 import json
 import time
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from collections import defaultdict
 from copy import copy
@@ -21,6 +23,7 @@ from benchmark import apply_manifest, comparison_pairs, coverage_report, paired_
 from contracts import sha256_file
 from diagnostics import ACTION_COUNTS, ROUTE_METRICS
 from patrol_eval import ScriptedSweep, fixed_window_scores, patrol_report
+from coverage_sweep import BoustrophedonCoverage
 from run_records import append_settings, create_run, read_settings
 from train_sb3 import (
     ACTION_METRICS, CATEGORICAL_MODES, ENV_OPTIONS, METRIC_NAMES, add_bridge_options, add_geometry_options, add_heat_options,
@@ -196,6 +199,7 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
         obs = env.reset()
         rng = np.random.default_rng(args.seed)
         sweep = ScriptedSweep(settings, env.num_envs, rng) if baseline == "sweep" else None
+        boustrophedon = BoustrophedonCoverage(settings, env.num_envs) if baseline == "boustrophedon" else None
         episode_reward = np.zeros(env.num_envs)
         ready = np.ones(env.num_envs, dtype=bool) if args.macro_actions else None
         for _ in range(args.episodes * args.max_episode_timesteps):
@@ -206,6 +210,8 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
                 inference_agents += env.num_envs if ready is None else int(ready.sum())
             elif sweep is not None:
                 action = sweep.actions(obs, ready, env.action_space)
+            elif boustrophedon is not None:
+                action = boustrophedon.actions(obs, ready, env.action_space)
             elif baseline in ("random", "heuristic", "reference"):
                 count = env.num_envs if ready is None else int(ready.sum())
                 shape = (count, *env.action_space.shape)
@@ -313,6 +319,8 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
             episode_reward.fill(0)
             if sweep is not None:
                 sweep.reset()
+            if boustrophedon is not None:
+                boustrophedon.reset()
             if len(results) >= args.episodes:
                 break
     if len(results) != args.episodes:
@@ -329,6 +337,7 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
         else f"coverage {summary['coverage_pct']:.2f}%"
     )
     print(f"[Eval] {args.scenario} seed {args.seed} | {policy_label} | {mission_score} | "
+          f"episode ticks {summary['episode_timesteps']:.0f} | "
           f"moves started {summary['started_move_pct']:.1f}% | "
           f"ended: {', '.join(sorted({row['termination_reason'] for row in results}))}")
     return {"settings": settings, "episodes": results, "mean": summary, "performance": {
@@ -366,6 +375,31 @@ def aggregate(episodes):
     return {"episodes": len(episodes), **{key: mean(row[key] for row in episodes) for key in fields if key in episodes[0]}}
 
 
+def init_evaluation_worker(ports):
+    global worker_port, worker_models
+    worker_port = ports.get()
+    worker_models = {}
+    torch.set_num_threads(1)
+
+
+def evaluate_forest_job(job):
+    trial, policies = job
+    trial.port = worker_port
+    print(f"[Worker {worker_port}] forest seed {trial.seed} started", flush=True)
+    results = []
+    for policy_name, path in policies:
+        if path and path not in worker_models:
+            worker_models[path] = PPO.load(path, device="cpu")
+        model = worker_models[path] if path else None
+        result = evaluate_scenario(trial, model, path, policy_name)
+        if model:
+            for row in result["episodes"]:
+                row["checkpoint_decisions"] = model.num_timesteps
+        results.append(result)
+    print(f"[Worker {worker_port}] forest seed {trial.seed} complete", flush=True)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evaluate a policy on seeded swarm scenarios.")
     executable = parser.add_mutually_exclusive_group(required=True)
@@ -376,11 +410,13 @@ def main():
     policy.add_argument("--idle", action="store_true")
     policy.add_argument("--random", action="store_true", help="Evaluate a seeded uniform random policy.")
     policy.add_argument("--sweep", action="store_true", help="Evaluate the scripted cold-seeking sweep reference.")
+    policy.add_argument("--boustrophedon", action="store_true", help="Evaluate the 3D coverage sweep reference.")
     policy.add_argument("--heuristic", action="store_true", help="Evaluate the observation-only trajectory reference.")
     policy.add_argument("--reference", action="store_true", help="Evaluate the route mission reference.")
     parser.add_argument("--compare_idle", action="store_true", help="Evaluate a checkpoint and idle reference on the same trials.")
     parser.add_argument("--compare_random", action="store_true", help="Evaluate a seeded random reference on the same trials.")
     parser.add_argument("--compare_sweep", action="store_true", help="Evaluate the scripted sweep alongside a checkpoint.")
+    parser.add_argument("--compare_boustrophedon", action="store_true")
     parser.add_argument("--compare_heuristic", action="store_true")
     parser.add_argument("--compare_reference", action="store_true")
     parser.add_argument("--joint_trace_limit", type=int, default=0, help="Bounded joint events per episode; written to the evaluation directory.")
@@ -400,6 +436,8 @@ def main():
     parser.add_argument("--episodes", type=int)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--forest_suite", action="store_true", help="Compare on the fixed 100-map forest coverage suite.")
+    parser.add_argument("--forest_profiles", type=int, nargs="+", help="Evaluate selected forest profile IDs (0–99) for diagnostics.")
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent forest suite workers (default: 1).")
     parser.add_argument("--split", choices=("selection", "final"))
     parser.add_argument("--max_episode_timesteps", type=int)
     parser.add_argument("--action_repeat", type=int)
@@ -410,6 +448,12 @@ def main():
     parser.add_argument("--plots", action="store_true", help="Save episode and cumulative reward plots.")
     parser.set_defaults(n_parallel=1, scenario=None)
     args = parser.parse_args()
+    if args.workers < 1 or args.workers > 100 or args.port < 1024 or args.port + args.workers - 1 > 65535:
+        parser.error("Workers must be 1–100 and their consecutive ports must be in 1024–65535")
+    if args.workers > 1 and (not args.forest_suite or args.viz or args.trace or args.plots or args.joint_trace_limit or args.airsim_bridge):
+        parser.error("Parallel workers require --forest_suite and do not support visualization, traces, plots or AirSim")
+    if args.forest_profiles and not args.forest_suite:
+        parser.error("--forest_profiles requires --forest_suite")
     try:
         manifest = apply_manifest(args)
     except (OSError, ValueError, KeyError) as error:
@@ -433,7 +477,12 @@ def main():
     if args.forest_suite:
         if args.manifest or args.split or args.forest_profile is not None:
             parser.error("--forest_suite cannot be combined with --manifest, --split or --forest_profile")
-        forest_suite = json.loads((Path(__file__).parent / "experiments/forest_coverage_100_v1.json").read_text(encoding="utf-8"))
+        forest_suite = json.loads((Path(__file__).parent / "experiments/forest_coverage_100_v2.json").read_text(encoding="utf-8"))
+        if args.forest_profiles:
+            ids = set(args.forest_profiles)
+            if len(ids) != len(args.forest_profiles) or not ids <= set(range(100)):
+                parser.error("Forest profile IDs must be unique and in 0–99")
+            forest_suite["profiles"] = [p for p in forest_suite["profiles"] if p["id"] in ids]
         if args.mission not in (None, "coverage"):
             parser.error("--forest_suite requires coverage")
         args.mission = "coverage"
@@ -460,6 +509,10 @@ def main():
         parser.error("--compare_random requires --model or --idle")
     if args.compare_sweep and not args.model:
         parser.error("--compare_sweep requires --model")
+    if args.compare_boustrophedon and not args.model:
+        parser.error("--compare_boustrophedon requires --model")
+    if (args.boustrophedon or args.compare_boustrophedon) and (args.mission != "coverage" or args.action_mode != "adjacent26"):
+        parser.error("Boustrophedon requires coverage with adjacent26 actions")
     if args.compare_heuristic and not args.model:
         parser.error("--compare_heuristic requires --model")
     if args.compare_reference and not args.model:
@@ -499,42 +552,64 @@ def main():
         trials.append(("random", None, None))
     if args.sweep or args.compare_sweep:
         trials.append(("sweep", None, None))
+    if args.boustrophedon or args.compare_boustrophedon:
+        trials.append(("boustrophedon", None, None))
     if args.heuristic or args.compare_heuristic:
         trials.append(("heuristic", None, None))
     if args.reference or args.compare_reference:
         trials.append(("reference", None, None))
     totals = defaultdict(list)
-    for scenario in args.scenarios:
-        for seed in args.seeds:
-            trial = copy(args)
-            trial.scenario = scenario
-            trial.seed = seed
-            if forest_suite:
-                trial.forest_profile = forest_profiles[seed]
-            label = f"{scenario}, seed {seed}"
-            results = []
-            for policy_name, path, model in trials:
-                if path:
-                    print(f"[Checkpoint] {path}", flush=True)
-                result = evaluate_scenario(trial, model, path, policy_name)
-                if model:
-                    for row in result["episodes"]:
-                        row["checkpoint_decisions"] = model.num_timesteps
-                append_settings(report, f"{label} / {path or policy_name}", result)
-                record_episodes(episode_csv, policy_name, path, trial, result["episodes"],
-                                model.num_timesteps if model else None)
-                totals[scenario, path or policy_name].extend(result["episodes"])
-                results.append(result)
-            for result in results[1:]:
-                paired_rows(result["episodes"], results[0]["episodes"])
-            for (policy_name, path, _), result in zip(trials, results):
-                if path is None:
-                    continue
-                for (reference, reference_path, _), comparison in zip(trials, results):
-                    if reference_path is None:
-                        append_settings(report, f"{label} / {path} minus {reference}", {
-                            key: value - comparison["mean"][key] for key, value in result["mean"].items()
-                        })
+    pool = None
+    if args.workers > 1:
+        context = multiprocessing.get_context("spawn")
+        ports = context.Queue()
+        for port in range(args.port, args.port + args.workers):
+            ports.put(port)
+        pool = ProcessPoolExecutor(max_workers=args.workers, mp_context=context,
+                                   initializer=init_evaluation_worker, initargs=(ports,))
+        jobs = []
+        for scenario in args.scenarios:
+            for seed in args.seeds:
+                trial = copy(args)
+                trial.scenario, trial.seed, trial.forest_profile = scenario, seed, forest_profiles[seed]
+                jobs.append((trial, [(name, path) for name, path, _ in trials]))
+        parallel_results = iter(pool.map(evaluate_forest_job, jobs))
+    try:
+        for scenario in args.scenarios:
+            for seed in args.seeds:
+                trial = copy(args)
+                trial.scenario = scenario
+                trial.seed = seed
+                if forest_suite:
+                    trial.forest_profile = forest_profiles[seed]
+                label = f"{scenario}, seed {seed}"
+                results = []
+                parallel_trial = next(parallel_results) if pool else None
+                for index, (policy_name, path, model) in enumerate(trials):
+                    if path:
+                        print(f"[Checkpoint] {path}", flush=True)
+                    result = parallel_trial[index] if pool else evaluate_scenario(trial, model, path, policy_name)
+                    if model:
+                        for row in result["episodes"]:
+                            row["checkpoint_decisions"] = model.num_timesteps
+                    append_settings(report, f"{label} / {path or policy_name}", result)
+                    record_episodes(episode_csv, policy_name, path, trial, result["episodes"],
+                                    model.num_timesteps if model else None)
+                    totals[scenario, path or policy_name].extend(result["episodes"])
+                    results.append(result)
+                for result in results[1:]:
+                    paired_rows(result["episodes"], results[0]["episodes"])
+                for (policy_name, path, _), result in zip(trials, results):
+                    if path is None:
+                        continue
+                    for (reference, reference_path, _), comparison in zip(trials, results):
+                        if reference_path is None:
+                            append_settings(report, f"{label} / {path} minus {reference}", {
+                                key: value - comparison["mean"][key] for key, value in result["mean"].items()
+                            })
+    finally:
+        if pool:
+            pool.shutdown(wait=True, cancel_futures=True)
     for (scenario, policy), episodes in totals.items():
         summary = aggregate(episodes)
         append_settings(directory / "summary.txt", f"{scenario} / {policy}", summary)

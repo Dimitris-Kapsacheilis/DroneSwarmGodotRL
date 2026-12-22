@@ -332,6 +332,35 @@ def check_collision_reset(args):
         raise AssertionError("Expected two collision terminals and automatic resets")
 
 
+def check_bumper_success(args):
+    trial = copy(args)
+    trial.action_mode = "adjacent26"
+    trial.adjacent_safety = "enforce"
+    trial.macro_actions = True
+    trial.scenario = "open"
+    trial.mission = "coverage"
+    trial.sensor_shape = "legacy"
+    trial.max_episode_timesteps = 20
+    script = ("--script", "res://training/tests/short_episode.gd", "--bumper-success-fixture")
+    with open_environment(trial, script) as env:
+        env.reset()
+        obs, rewards, dones, infos = env.step(np.full((3, 1), 6, dtype=np.int64))
+        assert dones.all(), "bumper collision did not reach the terminal transition"
+        assert all(not info["is_success"] and info["hit_teammate"] for info in infos)
+        assert all("Teammate Collision" in info["termination_reason"] for info in infos)
+        assert infos[0]["collision_event"]["source"] in ("bumper-body", "bumper-area")
+        assert rewards[0] < 0 and rewards[1] < 0 and rewards[2] > rewards[0]
+        assert infos[0]["collision_event"]["physics_frame"] > 0
+        assert set(infos[0]["collision_event"]["pair_ids"]) == {0, 1}
+        assert all(info["terminal_observation"]["obs"].shape == (138,) for info in infos)
+        assert not np.array_equal(obs["obs"][0, :3], obs["obs"][1, :3])
+        saved_event = dict(infos[0]["collision_event"])
+        _, _, next_dones, next_infos = env.step(np.full((3, 1), 6, dtype=np.int64))
+        assert not next_dones.any(), "collision leaked into the next reset episode"
+        assert infos[0]["collision_event"] == saved_event
+        assert all(not info.get("hit_teammate", False) for info in next_infos)
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     torch.manual_seed(1)
@@ -349,4 +378,5 @@ if __name__ == "__main__":
     check_bounded_routes(args)
     check_adjacent26(args)
     check_collision_reset(args)
+    check_bumper_success(args)
     print("Passed seeded resets, heat and motion feedback, continuous/discrete moves, rolling trajectories, bounded routes, shared failure, and time limits.")

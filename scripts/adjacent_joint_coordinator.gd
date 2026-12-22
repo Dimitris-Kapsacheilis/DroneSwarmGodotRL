@@ -4,6 +4,12 @@ const Geometry = preload("res://scripts/adjacent_joint_geometry.gd")
 var ages: Dictionary = {}
 var raw_conflicts := 0
 var predicted_boxes := 0
+var predicted_box_only := 0
+var denied_same_cell := 0
+var denied_center := 0
+var denied_box := 0
+var denied_box_only := 0
+var denied_infeasible := 0
 var denials := 0
 var selected_moves := 0
 var valid_requests := 0
@@ -23,6 +29,12 @@ func reset_episode() -> void:
 	ages.clear()
 	raw_conflicts = 0
 	predicted_boxes = 0
+	predicted_box_only = 0
+	denied_same_cell = 0
+	denied_center = 0
+	denied_box = 0
+	denied_box_only = 0
+	denied_infeasible = 0
 	denials = 0
 	selected_moves = 0
 	valid_requests = 0
@@ -53,6 +65,9 @@ func shapes(drone: Node3D) -> Array:
 func check_paths(paths: Array, shapes_list: Array, grid: Node) -> Dictionary:
 	var conflict := false
 	var boxes := 0
+	var box_only := 0
+	var same_cell := false
+	var center := false
 	var closest := INF
 	for i in range(paths.size()):
 		for j in range(i + 1, paths.size()):
@@ -65,8 +80,12 @@ func check_paths(paths: Array, shapes_list: Array, grid: Node) -> Dictionary:
 					grid.world_to_grid(a1) == grid.world_to_grid(b1))
 				conflict = conflict or pair.conflict
 				boxes += int(pair.box)
+				box_only += int(pair.box and not pair.same_cell and not pair.center)
+				same_cell = same_cell or pair.same_cell
+				center = center or pair.center
 				closest = minf(closest, pair.minimum_distance)
-	return {"conflict": conflict, "boxes": boxes, "closest": closest}
+	return {"conflict": conflict, "boxes": boxes, "box_only": box_only,
+		"same_cell": same_cell, "center": center, "closest": closest}
 
 func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: String) -> void:
 	var roster: Array = swarm.drones.duplicate()
@@ -95,7 +114,12 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 	if shape_list.any(func(s): return s.is_empty()):
 		for i in range(agents.size()):
 			if agents[i].is_ready_for_decision():
-				agents[i].set_action(actions[i])
+				var proposal: Dictionary = {}
+				for rec in records:
+					if rec.id == agents[i].drone.drone_id:
+						proposal = rec.proposal
+						break
+				agents[i].set_action(actions[i], proposal.get("values"))
 		return
 	if trace_limit > 0 and not pending_event.is_empty():
 		finish_trace(swarm)
@@ -156,25 +180,39 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 			var row := {"id": rec.id, "before": [rec.start.x, rec.start.y, rec.start.z],
 				"velocity": [nav.velocity.x, nav.velocity.y, nav.velocity.z],
 				"request": requests.get(rec.id), "ready": rec.ready,
-				"reason": "busy" if not rec.ready else "invalid" if not rec.proposal.get("valid", false) else "hold" if rec.proposal.get("hold", false) else "move",
+				"reason": "busy" if not rec.ready else rec.proposal.get("reason", "malformed"),
 				"targets": []}
 			for target in rec.targets:
 				row.targets.append([target.x, target.y, target.z])
 			if rec.ready:
 				row["mask"] = controller.get_obs()["obs"].slice(-27)
 			rows.append(row)
-		pending_event = {"frame": Engine.get_physics_frames(), "agents": rows, "selected_paths": selected_paths,
+		var serialized_paths := []
+		for path in selected_paths:
+			var points := []
+			for point: Vector3 in path:
+				points.append([point.x, point.y, point.z])
+			serialized_paths.append(points)
+		pending_event = {"frame": Engine.get_physics_frames(), "agents": rows, "selected_paths": serialized_paths,
 			"raw_conflict": raw.get("conflict", false), "box_conflicts": raw.get("boxes", 0), "mask": best}
 	decisions += 1
 	raw_conflicts += int(raw.get("conflict", false))
 	predicted_boxes += int(raw.get("boxes", 0))
+	predicted_box_only += int(raw.get("box_only", 0))
 	minimum_distance = minf(minimum_distance, float(raw.get("closest", INF)))
 	if best < 0:
+		if not pending_event.is_empty():
+			pending_event["coordinated_stop"] = true
+			for i in movers:
+				pending_event.agents[i]["granted"] = false
+				pending_event.agents[i]["denial_causes"] = {"infeasible": true}
 		var stops := []
 		for rec in records:
 			stops.append(Geometry.predict(rec.start, [], tick_distance, horizon))
 		if check_paths(stops, shape_list, grid).conflict:
 			if mode == "enforce":
+				denials += movers.size()
+				denied_infeasible += movers.size()
 				stop_infeasible(swarm, "no safe coordinated stop")
 				return
 			infeasible += 1
@@ -195,9 +233,24 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 		var rec: Dictionary = records[movers[bit]]
 		var granted: bool = best >= 0 and bool(best & (1 << bit))
 		var id: int = rec.id
+		if not pending_event.is_empty():
+			pending_event.agents[movers[bit]]["granted"] = granted
 		ages[id] = 0 if granted else int(ages.get(id, 0)) + 1
 		if not granted:
 			denials += 1
+			if best < 0:
+				denied_infeasible += 1
+			else:
+				var hypothetical: Array = selected_paths.duplicate(true)
+				hypothetical[movers[bit]] = Geometry.predict(rec.start, [rec.proposal.end], rec.distance, horizon)
+				var reason := check_paths(hypothetical, shape_list, grid)
+				if not pending_event.is_empty():
+					pending_event.agents[movers[bit]]["denial_causes"] = {
+						"same_cell": reason.same_cell, "center": reason.center, "box": reason.boxes > 0}
+				denied_same_cell += int(reason.same_cell)
+				denied_center += int(reason.center)
+				denied_box += int(reason.boxes > 0)
+				denied_box_only += int(reason.boxes > 0 and not reason.same_cell and not reason.center)
 		else:
 			selected_moves += 1
 		if granted != bool(rec.proposal.get("legacy_valid", false)):
@@ -207,7 +260,12 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 			rec.controller.joint_denial_streak = 0
 	for i in range(agents.size()):
 		if agents[i].is_ready_for_decision():
-			agents[i].set_action(actions[i])
+			var proposal: Dictionary = {}
+			for rec in records:
+				if rec.id == agents[i].drone.drone_id:
+					proposal = rec.proposal
+					break
+			agents[i].set_action(actions[i], proposal.get("values"))
 	for rec in records:
 		rec.controller.joint_wait = false
 
@@ -270,11 +328,17 @@ func finish_trace(swarm: Node) -> void:
 	if pending_event.is_empty():
 		return
 	var after := []
-	for drone in swarm.drones:
+	var roster: Array = swarm.drones.duplicate()
+	roster.sort_custom(func(a, b): return a.drone_id < b.drone_id)
+	for i in range(roster.size()):
+		var drone = roster[i]
 		var pos: Vector3 = drone.global_position
-		after.append([pos.x, pos.y, pos.z])
+		var before: Array = pending_event.agents[i].before
+		var velocity: Vector3 = drone.get_node("Navigator").velocity
+		after.append({"id": drone.drone_id, "position": [pos.x, pos.y, pos.z],
+			"displacement": [pos.x - before[0], pos.y - before[1], pos.z - before[2]],
+			"velocity": [velocity.x, velocity.y, velocity.z]})
 	pending_event["after"] = after
-	# Convert vectors to JSON-compatible arrays through Godot's Variant formatter.
 	events.append(pending_event)
 	pending_event = {}
 

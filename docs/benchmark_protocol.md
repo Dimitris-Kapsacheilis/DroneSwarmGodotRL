@@ -2,7 +2,7 @@
 
 ## Fixed forest coverage suite
 
-The `forest_coverage_100_v1.json` suite contains 100 repeatable maps with no NFZ. It crosses five requested tree counts (8, 20, 35, 55, 80), five height ranges and four crown-width ranges. Positions and individual sizes are seeded. Placement rejects overlaps and can produce fewer trees than requested on crowded maps. Each profile repeats on reset. Training reserves seeds 8000000–8000099 and disallows the fixed profile option.
+The `forest_coverage_100_v2.json` suite contains 100 repeatable maps with no NFZ. It crosses five requested tree counts (8, 20, 35, 55, 80), five height ranges and four crown-width ranges. Positions and individual sizes are seeded. Placement rejects overlaps and can produce fewer trees than requested on crowded maps. Each profile repeats on reset. Training reserves seeds 8000000–8000099 and disallows the fixed profile option.
 
 Compare trusted checkpoints with the same observation and action interfaces using one run's settings as the common evaluation configuration. Run from the repository root and replace the example paths.
 
@@ -10,12 +10,36 @@ Compare trusted checkpoints with the same observation and action interfaces usin
 $godot = "$env:USERPROFILE\Documents\godot.exe"
 $run = "training\runs\YOUR_RUN"
 & .\.venv\Scripts\python.exe training\evaluate.py --godot_path $godot --match_run $run `
-    --forest_suite --model "$run\best_model.zip" "training\runs\OTHER_RUN\best_model.zip"
+    --forest_suite --workers 4 --model "$run\best_model.zip" "training\runs\OTHER_RUN\best_model.zip"
 ```
 
-The suite uses one episode per map, deterministic actions, zero NFZ, a 6,000-decision cap and action repeat 1. The reference run supplies the remaining simulation and reward settings. The suite allows different teammate penalty weights in training contracts and evaluates all models with the reference penalty. Other interface mismatches are rejected.
+The suite uses one episode per map, deterministic actions, zero NFZ, a 12,000 shared sync-tick cap and action repeat 1. Version 1 used a 6,000-tick cap; results from the two versions are not directly comparable. The reference run supplies the remaining simulation and reward settings. The suite allows different teammate penalty weights in training contracts and evaluates all models with the reference penalty. Other interface mismatches are rejected.
 
 Results appear under `training/runs/evaluation/` in `forest_report.md`, `forest_profiles.csv`, `episodes.csv` and `forest_suite.json`. Ranking uses mean final coverage, with collision frequency as a tie-breaker. Paired layout and start hashes must match. Evaluation launches a Godot process for each map and checkpoint, so a full comparison can take substantial time. Use `--plots` to also record reward traces and plots, which increases output size.
+
+`--workers` sets the number of concurrent headless forest trials; it defaults to 1. Each worker uses a consecutive port starting at `--port` (default 11008). Choose an available port range and a worker count suitable for the machine. Parallel runs do not support visualization, traces, or plots. For a diagnostic subset, pass `--forest_profiles 0 1 2 3`; its report covers only those profiles and is not a full-suite result. Each checkpoint is evaluated on every selected map.
+
+### Boustrophedon coverage reference
+
+The reference divides horizontal sweep lanes among drones and alternates direction across 3D layers. It uses local adjacent26 availability and remembers observed clear edges to navigate around obstacles. After the sweep it targets observed uncovered frontiers and searches unvisited cells when no frontier is available. It continues until the simulator ends the episode. It has no full obstacle map and no guarantee of complete coverage. Lane spacing uses the configured sensor radius. The reference requires a coverage run with adjacent26 actions.
+
+Compare it with sampled PPO on the same maps from the repository root.
+
+```powershell
+$run = 'training/runs/forest_coverage_block_20261217_182729_3bce5f'
+$godot = "$env:USERPROFILE\Documents\godot.exe"
+& .\.venv\Scripts\python.exe training/evaluate.py --godot_path $godot --match_run $run `
+  --forest_suite --workers 4 --model "$run/best_model.zip" --stochastic --compare_boustrophedon
+```
+
+To watch the sweep on a selected map, use one worker and normal speed.
+
+```powershell
+& .\.venv\Scripts\python.exe training/evaluate.py --godot_path $godot --match_run $run `
+  --forest_suite --forest_profiles 10 --boustrophedon --viz --speedup 1
+```
+
+The evaluator writes the same episode CSV, coverage report and forest report used for PPO. The reference is deterministic and does not require a checkpoint.
 
 These are reserved seeds for future training. Earlier runs have not been audited for seed overlap. Repeated checkpoint selection against this suite makes it a validation set; use a separate unseen set for a final generalization claim.
 

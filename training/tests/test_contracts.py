@@ -84,6 +84,10 @@ class ContractTest(unittest.TestCase):
         enforced["interfaces"][0].update(adjacent_safety="enforce", adjacent_geometry_version="adjacent_joint_boxes_v1")
         with self.assertRaisesRegex(ValueError, "interfaces"):
             validate_contract(old, enforced)
+        newer = copy.deepcopy(enforced)
+        newer["interfaces"][0]["adjacent_geometry_version"] = "adjacent_joint_boxes_v2"
+        with self.assertRaisesRegex(ValueError, "interfaces"):
+            validate_contract(enforced, newer)
 
     def test_interrupted_save_does_not_replace_or_index(self):
         with tempfile.TemporaryDirectory() as temp:

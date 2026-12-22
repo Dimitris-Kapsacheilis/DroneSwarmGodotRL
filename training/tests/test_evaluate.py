@@ -1,16 +1,31 @@
 import argparse
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 from gymnasium.spaces import MultiDiscrete
 
 from evaluate import apply_recorded_options, heuristic_trajectory, predict_actions
+import evaluate
 from patrol_eval import ScriptedSweep, fixed_window_scores, patrol_report
 from train_sb3 import ENV_OPTIONS
 
 
 class EvaluateTest(unittest.TestCase):
+    def test_worker_assigns_port_and_reuses_checkpoint(self):
+        evaluate.worker_port = 49280
+        evaluate.worker_models = {}
+        model = Mock(num_timesteps=123)
+        trial = argparse.Namespace(port=11008, seed=10)
+        with patch.object(evaluate.PPO, "load", return_value=model) as load, \
+             patch.object(evaluate, "evaluate_scenario", return_value={"episodes": [{}]}) as run:
+            for _ in range(2):
+                result = evaluate.evaluate_forest_job((trial, [("ppo", "model.zip")]))
+                self.assertEqual(result[0]["episodes"][0]["checkpoint_decisions"], 123)
+            load.assert_called_once_with("model.zip", device="cpu")
+            self.assertEqual(trial.port, 49280)
+            self.assertEqual(run.call_count, 2)
+
     def test_heuristic_retains_prefix_and_uses_neighbor_interest(self):
         obs = np.zeros((1, 184), dtype=np.float32)
         obs[:, -22:-16] = [1/4, 3/4, 3/4, 3/4, 3/4, 3/4]

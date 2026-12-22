@@ -22,6 +22,7 @@ extends Node3D
 
 @export_group("Unvisited Coverage Visualization")
 @export_enum("Auto at 80%", "Always", "Off") var unvisited_display_mode := 0
+@export var coverage_fog_of_war := false
 var _unvisited_mesh: MultiMeshInstance3D
 var _unvisited_dirty := true
 var _unvisited_refresh_ms := 0
@@ -29,7 +30,7 @@ var _unvisited_refresh_ms := 0
 func _update_unvisited_visual() -> void:
 	if DisplayServer.get_name() == "headless":
 		return
-	var show_cells := mission == "coverage" and (unvisited_display_mode == 1 or
+	var show_cells := mission == "coverage" and (coverage_fog_of_war or unvisited_display_mode == 1 or
 		(unvisited_display_mode == 0 and get_coverage_percentage() >= 80.0))
 	if not show_cells:
 		if is_instance_valid(_unvisited_mesh):
@@ -40,13 +41,13 @@ func _update_unvisited_visual() -> void:
 		_unvisited_mesh.name = "UnvisitedCoverage"
 		_unvisited_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		var marker := BoxMesh.new()
-		marker.size = Vector3.ONE * cell_size * 0.38
+		marker.size = Vector3.ONE * cell_size * (1.0 if coverage_fog_of_war else 0.38)
 		var material := StandardMaterial3D.new()
 		material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		material.albedo_color = Color(1.0, 0.0, 1.0)
+		material.albedo_color = Color(0.27, 0.39, 0.55, 0.32) if coverage_fog_of_war else Color(1.0, 0.0, 1.0)
 		material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		# Remaining pockets stay visible behind trees and visited trails.
-		material.no_depth_test = true
+		material.no_depth_test = not coverage_fog_of_war
 		material.render_priority = 3
 		marker.material = material
 		var marker_instances := MultiMesh.new()
@@ -73,6 +74,18 @@ func _update_unvisited_visual() -> void:
 		instances.set_instance_transform(i, Transform3D(Basis.IDENTITY, grid_to_world(cells[i])))
 	_unvisited_dirty = false
 
+func set_coverage_fog_enabled(enabled: bool) -> void:
+	coverage_fog_of_war = enabled
+	if is_instance_valid(_unvisited_mesh):
+		_unvisited_mesh.hide()
+		_unvisited_mesh.queue_free()
+	_unvisited_mesh = null
+	_unvisited_dirty = true
+	_unvisited_refresh_ms = -500
+	for d_id in drone_multimeshes:
+		if is_instance_valid(drone_multimeshes[d_id]):
+			drone_multimeshes[d_id].visible = drone_visibility.get(d_id, true) and not (mission == "coverage" and enabled)
+
 const PatrolHeat = preload("res://scripts/missions/patrol_heat.gd")
 const RouteMission = preload("res://scripts/missions/route_mission.gd")
 var route_mission
@@ -84,6 +97,14 @@ const FRONTIER_STEP := 4
 const FACE_OFFSETS: Array[Vector3i] = [
 	Vector3i.RIGHT, Vector3i.LEFT, Vector3i.UP, Vector3i.DOWN, Vector3i.BACK, Vector3i.FORWARD,
 ]
+# Optional coverage coordination. Legacy behavior remains the default.
+var coordinated_frontiers := false
+var individual_discovery_fraction := 0.0
+var _assignment_frame := -1
+var _assigned_frontiers: Dictionary = {}
+var _scan_discoverers: Dictionary = {}
+var _discovery_credit: Dictionary = {}
+var _collect_discovery := false
 var _coverage_frontiers: Dictionary = {}
 var patrol_heat := PatrolHeat.new()
 var _heat_elapsed := 0.0
@@ -227,6 +248,8 @@ func sample_sensor_footprints() -> void:
 	if is_patrol():
 		patrol_heat.begin_sensor_sample()
 
+	_scan_discoverers.clear()
+	_collect_discovery = mission == "coverage" and individual_discovery_fraction > 0.0
 	for drone_node in drones:
 		if (
 			not is_instance_valid(drone_node)
@@ -258,11 +281,21 @@ func sample_sensor_footprints() -> void:
 			heading = navigator.sensor_heading
 		_mark_drone_visited_around(d_id, drone_3d.global_position, heading, shape)
 
+	_finish_discovery_sample()
 	if is_patrol():
 		patrol_heat.finish_sensor_sample(heat_decay_seconds)
 		patrol_heat.update_percentage(total_traversable_cells)
 		_frontier_frame = -1
 		drone_mesh_dirty[HEAT_TRAIL_ID] = true
+
+
+func _finish_discovery_sample() -> void:
+	_collect_discovery = false
+	for coord in _scan_discoverers:
+		var observers: Array = _scan_discoverers[coord]
+		for id in observers:
+			_discovery_credit[id] = float(_discovery_credit.get(id, 0.0)) + 1.0 / observers.size()
+	_scan_discoverers.clear()
 
 
 func _process(_delta: float) -> void:
@@ -368,7 +401,7 @@ func _create_drone_multimesh(d_id: int) -> void:
 	mm.mesh = box_mesh
 
 	mmi.multimesh = mm
-	mmi.visible = drone_visibility.get(d_id, true)
+	mmi.visible = drone_visibility.get(d_id, true) and not (mission == "coverage" and coverage_fog_of_war)
 
 	drone_multimeshes[d_id] = mmi
 
@@ -445,7 +478,7 @@ func set_drone_trail_visible(
 		drone_multimeshes.has(d_id)
 		and is_instance_valid(drone_multimeshes[d_id])
 	):
-		drone_multimeshes[d_id].visible = is_visible
+		drone_multimeshes[d_id].visible = is_visible and not (mission == "coverage" and coverage_fog_of_war)
 
 
 
@@ -458,7 +491,7 @@ func set_all_trails_visible(is_visible: bool) -> void:
 		if not is_instance_valid(mmi):
 			continue
 
-		mmi.visible = is_visible
+		mmi.visible = is_visible and not (mission == "coverage" and coverage_fog_of_war)
 
 
 
@@ -517,7 +550,7 @@ func _mark_drone_visited_around(
 				if not is_cell_strictly_free(coord) or not sensor_line_of_sight(world_pos, coord):
 					continue
 
-				_mark_visited(coord)
+				_record_sensor_visit(coord, d_id)
 				if patrol:
 					var strength := clampf(1.0 - distance / maxf(range_limit, 0.001), 0.05, 1.0)
 					_deposit_sensor_heat(d_id, coord, strength)
@@ -558,7 +591,7 @@ func _scan_cone(d_id: int, origin: Vector3, heading: Vector3) -> void:
 				var lateral_squared := maxf(0.0, offset.length_squared() - forward_distance * forward_distance)
 				if lateral_squared > radius * radius or not is_cell_strictly_free(cell) or not sensor_line_of_sight(origin, cell):
 					continue
-				_mark_visited(cell)
+				_record_sensor_visit(cell, d_id)
 				if patrol:
 					var depth_heat := lerpf(1.0, 0.22, forward_distance / depth)
 					var edge_heat := lerpf(1.0, 0.65, sqrt(lateral_squared) / radius)
@@ -656,6 +689,10 @@ func clear_sensor_history() -> void:
 		drone_multimeshes[HEAT_TRAIL_ID].visible = is_patrol() and drone_visibility.get(HEAT_TRAIL_ID, true)
 		drone_multimeshes[HEAT_TRAIL_ID].multimesh.instance_count = 0
 	visited_cells.clear()
+	_assignment_frame = -1
+	_assigned_frontiers.clear()
+	_scan_discoverers.clear()
+	_discovery_credit.clear()
 	_coverage_frontiers.clear()
 	_last_coverage_scan.clear()
 
@@ -965,6 +1002,21 @@ func get_adjacent_octree_center(
 # FRONTIER DETECTION
 # ============================================================
 
+func _record_sensor_visit(coord: Vector3i, drone_id: int) -> void:
+	if _collect_discovery:
+		if not visited_cells.has(coord):
+			_scan_discoverers[coord] = [drone_id]
+		elif _scan_discoverers.has(coord) and not _scan_discoverers[coord].has(drone_id):
+			_scan_discoverers[coord].append(drone_id)
+	_mark_visited(coord)
+
+
+func take_discovery_credit(drone_id: int) -> float:
+	var credit := float(_discovery_credit.get(drone_id, 0.0))
+	_discovery_credit.erase(drone_id)
+	return credit
+
+
 func _mark_visited(coord: Vector3i) -> void:
 	if visited_cells.has(coord):
 		return
@@ -984,6 +1036,55 @@ func _mark_visited(coord: Vector3i) -> void:
 func _restore_frontier(coord: Vector3i) -> void:
 	if not is_patrol() and is_cell_strictly_free(coord) and _has_visited_neighbor(coord):
 		_coverage_frontiers[coord] = grid_to_world(coord)
+
+
+# Greedily assign distinct, spatially separated boundary cells to the swarm.
+# Cache once per physics frame so all agents see the same allocation.
+func assigned_frontier(drone_id: int) -> Vector3:
+	var frame := Engine.get_physics_frames()
+	if _assignment_frame != frame:
+		_assignment_frame = frame
+		_assigned_frontiers.clear()
+		var positions: Dictionary = {}
+		for node in get_tree().get_nodes_in_group("drones"):
+			if is_instance_valid(node) and node is Node3D and _has_property(node, "drone_id"):
+				positions[int(node.get("drone_id"))] = (node as Node3D).global_position
+		var ids := positions.keys()
+		ids.sort()
+		var chosen: Array[Vector3] = []
+		while not ids.is_empty():
+			var best_id := -1
+			var best_pos := Vector3.INF
+			var best_cost := INF
+			for id in ids:
+				for candidate: Vector3 in _coverage_frontiers.values():
+					var separated := true
+					for prior in chosen:
+						if candidate.distance_squared_to(prior) < 9.0 * cell_size * cell_size:
+							separated = false
+							break
+					if not separated:
+						continue
+					var cost: float = candidate.distance_squared_to(positions[id])
+					if cost < best_cost or (is_equal_approx(cost, best_cost) and
+						(best_id < 0 or int(id) < best_id or (int(id) == best_id and _frontier_less(candidate, best_pos)))):
+						best_cost = cost
+						best_id = int(id)
+						best_pos = candidate
+			if best_id < 0:
+				break
+			_assigned_frontiers[best_id] = best_pos
+			chosen.append(best_pos)
+			ids.erase(best_id)
+	return _assigned_frontiers.get(drone_id, Vector3.INF)
+
+
+func _frontier_less(a: Vector3, b: Vector3) -> bool:
+	if a.x != b.x:
+		return a.x < b.x
+	if a.y != b.y:
+		return a.y < b.y
+	return a.z < b.z
 
 
 func get_frontier_centroids(

@@ -7,7 +7,7 @@ from pathlib import Path
 CONTRACT_VERSION = 1
 # Scenario, seed and initial free voxel count describe an experiment, not an interface.
 INTERFACE_FIELDS = (
-    "adjacent_safety", "adjacent_geometry_version",
+    "adjacent_safety", "adjacent_geometry_version", "coordinated_frontiers", "individual_discovery_fraction",
     "teammate_collision_penalty",
     "observation_schema", "action_mode", "trajectory_encoding", "trajectory_waypoints",
     "trajectory_execution_waypoints", "trajectory_replan_steps", "macro_actions",
@@ -56,7 +56,7 @@ def source_identity(root=None):
 def make_contract(worlds, observation_shape, action_space, *, identify_source=True):
     interfaces = []
     for world in worlds:
-        world = {"adjacent_safety": "legacy", "adjacent_geometry_version": "legacy", **world}
+        world = {"adjacent_safety": "legacy", "adjacent_geometry_version": "legacy", "coordinated_frontiers": False, "individual_discovery_fraction": 0.0, **world}
         missing = [key for key in INTERFACE_FIELDS if key not in world]
         if missing:
             raise ValueError(f"Godot does not provide contract fields: {missing}. Use a current build.")
@@ -76,7 +76,7 @@ def validate_contract(saved, current, *, allow_render_speed=False):
     for key in ("interfaces", "observation_shape", "action_space"):
         before, after = saved.get(key), current.get(key)
         if key == "interfaces" and before:
-            before = [{"adjacent_safety": "legacy", "adjacent_geometry_version": "legacy", **item} for item in before]
+            before = [{"adjacent_safety": "legacy", "adjacent_geometry_version": "legacy", "coordinated_frontiers": False, "individual_discovery_fraction": 0.0, **item} for item in before]
         if key == "interfaces" and allow_render_speed and before and after:
             def without_equivalent_render_speed(world):
                 result = dict(world)

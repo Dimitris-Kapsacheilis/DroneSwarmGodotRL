@@ -79,6 +79,7 @@ func run() -> void:
 				assert(not swarm.swarm_failed)
 				assert(a.global_position == pa and b.global_position == pb)
 				assert(ca.joint_denials == 1 and cb.joint_denials == 1)
+				assert(scene.joint_coordinator.denied_same_cell == 2)
 				assert(ca._started_moves == 1 and cb._started_moves == 1)
 				for repeat in range(2):
 					scene.joint_coordinator.dispatch(agents, actions, swarm, scene.get_node("GridManager"), mode)

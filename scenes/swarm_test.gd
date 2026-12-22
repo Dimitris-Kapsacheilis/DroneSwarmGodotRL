@@ -1,5 +1,7 @@
 extends Node3D
 
+var simulation_physics_ticks := 0
+
 const JointCoordinator = preload("res://scripts/adjacent_joint_coordinator.gd")
 var adjacent_safety := "legacy"
 var joint_coordinator = JointCoordinator.new()
@@ -131,6 +133,12 @@ func configure_training(options: Dictionary) -> void:
 	var predictions := clampi(options.get("mpc_prediction_horizon", str(mpc_prediction_horizon)).to_int(), 1, 50)
 	var replan_steps := clampi(options.get("mpc_execution_steps", str(mpc_execution_steps)).to_int(), 1, predictions)
 	var mode: String = options.get("action_mode", rl_action_mode)
+	grid.coordinated_frontiers = str(options.get("coordinated_frontiers", "false")).to_lower() == "true"
+	grid.individual_discovery_fraction = clampf(str(options.get("individual_discovery_fraction", "0")).to_float(), 0.0, 1.0)
+	if mission != "coverage" and (grid.coordinated_frontiers or grid.individual_discovery_fraction > 0.0):
+		push_error("Frontier coordination and discovery credit require coverage")
+		get_tree().quit(2)
+		return
 	adjacent_safety = options.get("adjacent_safety", "legacy")
 	if adjacent_safety not in ["legacy", "shadow", "enforce"]:
 		push_error("Unknown adjacent_safety mode")
@@ -235,21 +243,31 @@ func joint_metrics() -> Dictionary:
 		joint_coordinator.finish_trace($"Swarm Controller")
 	var result := {"joint_raw_conflicts": joint_coordinator.raw_conflicts,
 		"joint_predicted_boxes": joint_coordinator.predicted_boxes,
+		"joint_predicted_box_only": joint_coordinator.predicted_box_only,
+		"joint_denied_same_cell": joint_coordinator.denied_same_cell,
+		"joint_denied_center": joint_coordinator.denied_center,
+		"joint_denied_box": joint_coordinator.denied_box,
+		"joint_denied_box_only": joint_coordinator.denied_box_only,
+		"joint_denied_infeasible": joint_coordinator.denied_infeasible,
 		"joint_proposed_denials": joint_coordinator.denials,
 		"joint_selected_moves": joint_coordinator.selected_moves,
 		"joint_valid_requests": joint_coordinator.valid_requests,
 		"joint_infeasible": joint_coordinator.infeasible,
 		"joint_deadlocks": joint_coordinator.deadlocks,
 		"joint_differences": joint_coordinator.differences,
+		"joint_observed_bumper_callbacks": $"Swarm Controller".observed_bumper_callbacks,
+		"joint_ignored_transient_bumpers": $"Swarm Controller".ignored_transient_bumpers,
 		"joint_minimum_distance": joint_coordinator.minimum_distance if is_finite(joint_coordinator.minimum_distance) else null}
 	if joint_coordinator.trace_limit > 0:
 		result["joint_trace"] = JSON.stringify(joint_coordinator.events)
 	return result
 
 func _physics_process(_delta: float) -> void:
+	simulation_physics_ticks += 1
 	if adjacent_safety == "enforce" and is_instance_valid($"Swarm Controller") and not $"Swarm Controller".swarm_failed:
 		joint_coordinator.revalidate($"Swarm Controller", $GridManager)
 
 
 func reset_joint_episode() -> void:
+	simulation_physics_ticks = 0
 	joint_coordinator.reset_episode()

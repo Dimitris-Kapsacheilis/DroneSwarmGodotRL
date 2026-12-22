@@ -22,11 +22,17 @@ extends Control
 var view_containers: Array[SubViewportContainer] = []
 var master_all_checkbox: CheckBox = null
 var unvisited_option: OptionButton
+var fog_toggle: CheckBox
+var step_stats: Label
 var created_drone_checkboxes: Dictionary = {}
 var _is_updating_toggles: bool = false
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	step_stats = Label.new()
+	step_stats.add_theme_constant_override("outline_size", 4)
+	step_stats.text = "Physics ticks 0\nDecisions (team) 0"
+	$MissionStats.add_child(step_stats)
 	for control in [$MissionStats, $DroneSpeed, $TrailToggles, $ViewLayoutOption]:
 		control.set_meta("hud_origin", control.position)
 	get_viewport().size_changed.connect(_fit_controls)
@@ -58,6 +64,15 @@ func _fit_controls() -> void:
 
 func _process(_delta: float) -> void:
 	if grid_manager != null:
+		var sync_node = grid_manager.get_parent().get_node_or_null("Sync")
+		var decisions := 0
+		for drone in get_tree().get_nodes_in_group("drones"):
+			var controller = drone.get_node_or_null("AIController3D")
+			if controller != null:
+				decisions += int(controller._policy_decisions)
+		if sync_node != null and step_stats != null:
+			var world = grid_manager.get_parent()
+			step_stats.text = "Physics ticks %d\nDecisions (team) %d" % [world.simulation_physics_ticks, decisions]
 		var patrol: bool = grid_manager.is_patrol()
 		coverage_text.visible = true
 		heat_text.visible = patrol
@@ -77,6 +92,8 @@ func _process(_delta: float) -> void:
 	# Dynamically register drone checkboxes as drones spawn
 	if unvisited_option and grid_manager:
 		unvisited_option.visible = grid_manager.mission == "coverage"
+	if fog_toggle and grid_manager:
+		fog_toggle.visible = grid_manager.mission == "coverage"
 	_sync_drone_checkboxes()
 
 # =====================================================
@@ -190,6 +207,13 @@ func _setup_trail_toggle_ui() -> void:
 			grid_manager.unvisited_display_mode = index
 	)
 	trail_toggles_container.add_child(unvisited_option)
+	fog_toggle = CheckBox.new()
+	fog_toggle.text = "Fog of war"
+	fog_toggle.visible = false
+	if grid_manager:
+		fog_toggle.button_pressed = grid_manager.coverage_fog_of_war
+		fog_toggle.toggled.connect(grid_manager.set_coverage_fog_enabled)
+	trail_toggles_container.add_child(fog_toggle)
 
 	master_all_checkbox = CheckBox.new()
 	master_all_checkbox.custom_minimum_size.y = 36
