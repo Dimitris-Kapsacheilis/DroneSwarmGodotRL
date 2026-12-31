@@ -46,6 +46,15 @@ def apply_recorded_options(args, world):
         if option not in ("scenario", "route_seed") and getattr(args, option, None) is None:
             key = "simulation_speed" if option == "speedup" else SAVED_OPTIONS.get(option, option)
             value = world.get(key, LEGACY_PATROL_WEIGHTS.get(option))
+            if option == "forest_extent" and value is None:
+                value = {(24, 24, 24): "compact", (36, 24, 36): "wide",
+                         (30, 30, 30): "standard"}.get(tuple(world.get("grid_size", ())))
+            if option == "wind_mps" and (value is None or value < 0):
+                continue
+            if option == "drone_airspeed_mps" and value is None and "flight_speed" in world:
+                value = world["flight_speed"] / world.get("world_units_per_meter", 1.0)
+            if option == "domain_profile_file" and (not value or getattr(args, "domain_randomization", None) is False):
+                continue
             if option == "coverage_reward_total" and value is not None and value < 0:
                 value = None
             setattr(args, option, value)
@@ -184,6 +193,11 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
                     {**interface, "teammate_collision_penalty": current["interfaces"][0]["teammate_collision_penalty"]}
                     for interface in saved["interfaces"]
                 ]}
+            if getattr(args, "explicit_domain_randomization", False) and saved and saved.get("interfaces"):
+                # Explicit distribution shifts are evaluation experiments, not resumes.
+                saved = {**saved, "interfaces": [
+                    {**item, "domain_randomization_version": current["interfaces"][0]["domain_randomization_version"]}
+                    for item in saved["interfaces"]]}
             if saved is not None or not getattr(args, "legacy_contract", False):
                 if getattr(args, "explicit_adjacent_safety", False) and saved and saved.get("interfaces"):
                     saved = {**saved, "interfaces": [
@@ -284,8 +298,18 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
                 if not info.get(key) or any(agent.get(key) != info[key] for agent in infos):
                     raise RuntimeError(f"Missing or inconsistent {key} in terminal information.")
             metrics = {name: info[name] for name in METRIC_NAMES}
+            metrics["battery_min_ratio"] = min(agent["battery_min_ratio"] for agent in infos)
+            metrics["battery_reserve_breached"] = any(agent["battery_reserve_breached"] for agent in infos)
             for name in ("hit_nfz", "hit_obstacle", "hit_teammate"):
                 metrics[name] = any(agent[name] for agent in infos)
+            metrics["hit_wildlife"] = any(agent["hit_wildlife"] for agent in infos)
+            metrics["wildlife_proximity_samples"] = sum(agent["wildlife_proximity_samples"] for agent in infos)
+            metrics["wildlife_min_clearance"] = min(
+                (agent["wildlife_min_clearance"] for agent in infos if agent["wildlife_min_clearance"] >= 0), default=-1)
+            metrics["hit_moving_obstacle"] = any(agent["hit_moving_obstacle"] for agent in infos)
+            metrics["moving_obstacle_proximity_samples"] = sum(agent["moving_obstacle_proximity_samples"] for agent in infos)
+            metrics["moving_obstacle_min_clearance"] = min(
+                (agent["moving_obstacle_min_clearance"] for agent in infos if agent["moving_obstacle_min_clearance"] >= 0), default=-1)
             for name in dict.fromkeys((*ACTION_METRICS, *ACTION_COUNTS)):
                 metrics[name] = mean(agent[name] for agent in infos)
             metrics["patrol_drone_heat_gain"] = mean(agent["patrol_drone_heat_gain"] for agent in infos)
@@ -299,6 +323,20 @@ def evaluate_scenario(args, model, checkpoint=None, baseline="idle"):
                 **timing_metrics,
                 "training_safety_mode": (getattr(model, "simulator_contract", None) or {}).get("interfaces", [{}])[0].get("adjacent_safety", "legacy") if model else "none",
                 "collision_event": json.dumps(info.get("collision_event", {})),
+                "domain_episode_record": info.get("domain_episode_record", ""),
+                "domain_geometry_record": info.get("domain_geometry_record", ""),
+                "domain_diagnostics": info.get("domain_diagnostics", ""),
+                "recovery_outcome": info.get("recovery_outcome", ""),
+                "recovery_ticks": info.get("recovery_ticks", 0),
+                "recovery_moves": info.get("recovery_moves", 0),
+                "command_acknowledgments": json.dumps([
+                    {"timeline": agent.get("timed_command_timeline", {}), "counts": agent.get("timed_command_ack_counts", {}), "last": agent.get("timed_command_last_ack", {}), "received": agent.get("timed_command_received_ack", {}),
+                     "return_delivered": agent.get("timed_ack_delivered", 0), "return_lost": agent.get("timed_ack_lost", 0),
+                     "return_pending": agent.get("timed_ack_pending", 0), "return_timeouts": agent.get("timed_ack_timeouts", 0)}
+                    for agent in infos
+                ]),
+                **{key: sum(agent.get(key, 0) for agent in infos) for key in
+                   ("timed_command_drops", "timed_command_expirations", "timed_command_deliveries", "motion_safety_interventions")},
                 "policy_seed": args.policy_seed,
                 "evaluation_safety_mode": settings.get("adjacent_safety", "legacy"),
                 **{k: v for k, v in info.items() if k.startswith("joint_") and isinstance(v, (int, float))},
@@ -367,7 +405,7 @@ def record_episodes(path, label, model, trial, episodes, decisions=None):
 def aggregate(episodes):
     fields = ("mean_drone_return", "patrol_mean_heat_pct", "patrol_mean_cold_pct", "coverage_pct",
               "episode_timesteps", "simulated_seconds", "time_limit", "is_success", "battery_depleted",
-              "hit_nfz", "hit_obstacle", "hit_teammate", "static_rejections", "dynamic_rejections",
+              "hit_nfz", "hit_obstacle", "hit_teammate", "hit_wildlife", "wildlife_proximity_samples", "static_rejections", "dynamic_rejections",
               "rejected_moves", "safety_aborts", "started_moves", "policy_decisions",
               "patrol_team_heat_gain", "patrol_drone_heat_gain", "patrol_revisit_events", "patrol_revisited_pct",
               *ROUTE_METRICS,
@@ -448,6 +486,8 @@ def main():
     parser.add_argument("--plots", action="store_true", help="Save episode and cumulative reward plots.")
     parser.set_defaults(n_parallel=1, scenario=None)
     args = parser.parse_args()
+    args.explicit_domain_randomization = args.domain_randomization is not None
+    explicit_profile = args.domain_profile_file is not None
     if args.workers < 1 or args.workers > 100 or args.port < 1024 or args.port + args.workers - 1 > 65535:
         parser.error("Workers must be 1–100 and their consecutive ports must be in 1024–65535")
     if args.workers > 1 and (not args.forest_suite or args.viz or args.trace or args.plots or args.joint_trace_limit or args.airsim_bridge):
@@ -469,6 +509,15 @@ def main():
             if not worlds:
                 parser.error("--match_run needs a training record with effective Godot world settings")
             apply_recorded_options(args, worlds[0])
+            if not explicit_profile and args.domain_profile_file:
+                from domain_profile import validate_profile
+                try:
+                    actual_hash = validate_profile(args.domain_profile_file)
+                except (OSError, ValueError, TypeError) as error:
+                    parser.error(str(error))
+                if actual_hash != worlds[0].get("domain_profile_sha256", ""):
+                    parser.error("Recorded empirical profile has changed; supply an explicit profile for a new experiment")
+
             if args.scenarios is None and worlds[0].get("scenario"):
                 args.scenarios = [worlds[0]["scenario"]]
         except (OSError, ValueError) as error:
@@ -503,6 +552,31 @@ def main():
     if min(args.episodes, args.max_episode_timesteps, args.action_repeat, args.speedup) < 1:
         parser.error("Episode count, episode cap, action repeat, and speedup must be positive")
     validate_heat_options(parser, args)
+    if args.battery_reserve_mode in ("return", "land") and args.adjacent_safety not in ("enforce", "estimated"):
+        parser.error("--battery_reserve_mode return or land requires enforced joint safety")
+    if args.onboard_arbitration and (args.adjacent_safety != "estimated" or
+            (args.domain_sources is not None and "communications" not in args.domain_sources.split(","))):
+        parser.error("Onboard arbitration requires estimated safety and communications")
+    if args.observation_ages and (not args.domain_randomization or args.graph_observations):
+        parser.error("Observation ages require randomized shared PPO")
+    if args.adjacent_safety == "estimated" and (
+        not args.domain_randomization or (args.domain_sources is not None and "localization" not in args.domain_sources.split(","))
+    ):
+        parser.error("--adjacent_safety estimated requires --domain_randomization and the localization source")
+    if args.battery_reserve_abort_threshold is not None and not 0 <= args.battery_reserve_abort_threshold < 1:
+        parser.error("--battery_reserve_abort_threshold must be in [0, 1)")
+    if args.domain_profile_file is not None:
+        from domain_profile import validate_profile
+        if not args.domain_randomization or args.domain_severity not in (None, 1.0):
+            parser.error("Empirical profiles require domain randomization and severity 1")
+        try:
+            validate_profile(args.domain_profile_file)
+        except (OSError, ValueError, TypeError) as error:
+            parser.error(str(error))
+    if args.domain_severity is not None and not 0 <= args.domain_severity <= 1.5:
+        parser.error("--domain_severity must be between 0 and 1.5")
+    if args.domain_clean_fraction is not None and not 0 <= args.domain_clean_fraction <= 1:
+        parser.error("--domain_clean_fraction must be between 0 and 1")
     if args.compare_idle and not args.model:
         parser.error("--compare_idle requires --model")
     if args.compare_random and not (args.model or args.idle):

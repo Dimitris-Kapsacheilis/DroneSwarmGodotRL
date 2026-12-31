@@ -2,6 +2,10 @@ extends Node3D
 
 var simulation_physics_ticks := 0
 
+const DomainRandomization = preload("res://scripts/domain_randomization.gd")
+var domain_model = DomainRandomization.new()
+var domain_seed := 1
+
 const JointCoordinator = preload("res://scripts/adjacent_joint_coordinator.gd")
 var adjacent_safety := "legacy"
 var joint_coordinator = JointCoordinator.new()
@@ -21,9 +25,21 @@ const SharedArena = preload("res://scripts/airsim/shared_arena.gd")
 var airsim_bridge: Node3D
 var _airsim_status: Label
 var _shared_arena: Dictionary = {}
+var random_forest_view := false
+
+func is_random_forest_view() -> bool:
+	return random_forest_view
 
 func _enter_tree() -> void:
 	for argument in OS.get_cmdline_user_args():
+		if argument == "--random-forest":
+			random_forest_view = true
+			$Obstacles.training_map = "forest"
+			$Obstacles.moving_wildlife = true
+			$NoFlyZoneManager.num_zones = 0
+			$"Swarm Controller".num_drones = 3
+		if argument == "--moving-obstacles":
+			$Obstacles.moving_wildlife = true
 		if argument == "--map=forest":
 			$Obstacles.training_map = "forest"
 			$NoFlyZoneManager.num_zones = 0
@@ -50,6 +66,14 @@ func _ready() -> void:
 		for mesh_node in find_children("*", "MeshInstance3D", true, false):
 			mesh_node.mesh = null
 	$"Swarm Controller".reset_environment()
+	if random_forest_view:
+		var viewer := preload("res://scripts/maps/random_forest_view.gd").new()
+		viewer.name = "RandomForestView"
+		add_child(viewer)
+	if DisplayServer.get_name() != "headless":
+		var wind_visuals := preload("res://scripts/wind_visualizer.gd").new()
+		wind_visuals.name = "WindVisuals"
+		add_child(wind_visuals)
 	if not $Sync.interactive_training:
 		var options := AirSimBridge.launch_options()
 		var launch_enabled: bool = get_tree().get_meta("launch_airsim_bridge", false)
@@ -105,7 +129,16 @@ func _process(_delta: float) -> void:
 	if airsim_bridge and _airsim_status:
 		_airsim_status.text = airsim_bridge.status
 
+func get_domain_model():
+	return domain_model
+
+func reset_domain(seed_value: int, episode: int, count: int) -> void:
+	domain_model.reset(seed_value, episode, count)
+	if is_instance_valid($Obstacles):
+		$Obstacles.domain_map = domain_model.map_parameters() if domain_model.has_source("map") else {}
+
 func set_training_seed(value: int) -> void:
+	domain_seed = value
 	$"Swarm Controller".rng.seed = value
 	$GridManager.mission_seed = value ^ 104729
 	$NoFlyZoneManager.rng.seed = value + 2
@@ -118,6 +151,31 @@ func configure_training_roster(options: Dictionary) -> void:
 
 func configure_training(options: Dictionary) -> void:
 	var grid := $GridManager as GridManager
+	if options.has("moving_encounters"):
+		$Obstacles.moving_encounters = str(options["moving_encounters"])
+	if options.has("moving_obstacles"):
+		$Obstacles.moving_wildlife = str(options["moving_obstacles"]).to_lower() == "true"
+	var extent := str(options.get("forest_extent", "standard"))
+	var sizes := {"compact": Vector3i(24, 24, 24), "standard": Vector3i(30, 30, 30), "wide": Vector3i(36, 24, 36)}
+	if not sizes.has(extent) or (extent != "standard" and ($Obstacles.training_map != "forest" or not _shared_arena.is_empty())):
+		push_error("Nonstandard forest extent requires the forest map without a shared arena")
+		get_tree().quit(2)
+		return
+	if extent != "standard":
+		grid.set_extent_before_training(sizes[extent])
+		$Obstacles.spawn_box_size = Vector3(grid.grid_size) * grid.cell_size
+		$Obstacles.spawn_center = $Obstacles.spawn_box_size * 0.5
+	domain_model.enabled = str(options.get("domain_randomization", "false")).to_lower() == "true"
+	if options.has("domain_sources"):
+		domain_model.sources = Array(str(options["domain_sources"]).split(",", false))
+	if options.has("domain_profile_file"):
+		if not domain_model.load_empirical_profile(str(options["domain_profile_file"])):
+			push_error("Cannot load domain profile")
+			get_tree().quit(1)
+	domain_model.map_family_override = str(options.get("domain_map_family", "auto"))
+	domain_model.severity = clampf(str(options.get("domain_severity", "1")).to_float(), 0.0, 1.5)
+	domain_model.physical_wind_mps = maxf(0.0, str(options["wind_mps"]).to_float()) if options.has("wind_mps") else -1.0
+	domain_model.clean_fraction = clampf(str(options.get("domain_clean_fraction", "0.2")).to_float(), 0.0, 1.0)
 	var mission: String = options.get("mission", grid.mission)
 	if options.has("route_seed"):
 		grid.mission_seed = str(options["route_seed"]).to_int()
@@ -140,8 +198,12 @@ func configure_training(options: Dictionary) -> void:
 		get_tree().quit(2)
 		return
 	adjacent_safety = options.get("adjacent_safety", "legacy")
-	if adjacent_safety not in ["legacy", "shadow", "enforce"]:
+	if adjacent_safety not in ["legacy", "shadow", "enforce", "estimated"]:
 		push_error("Unknown adjacent_safety mode")
+		get_tree().quit(2)
+		return
+	if adjacent_safety == "estimated" and (not domain_model.enabled or not domain_model.sources.has("localization")):
+		push_error("Estimated safety requires domain randomization with localization enabled")
 		get_tree().quit(2)
 		return
 	if adjacent_safety != "legacy" and (mode != "adjacent26" or mission != "coverage" or
@@ -151,16 +213,34 @@ func configure_training(options: Dictionary) -> void:
 		push_error("Adjacent safety requires three-drone unit-voxel coverage, adjacent26, macro actions, repeat 1 and legacy radius 3")
 		get_tree().quit(2)
 		return
+	if str(options.get("battery_reserve_mode", "abort")) in ["return", "land"] and adjacent_safety not in ["enforce", "estimated"]:
+		push_error("Recovery return requires enforced joint safety")
+		get_tree().quit(2)
+		return
+	domain_model.onboard_arbitration = str(options.get("onboard_arbitration", "false")).to_lower() == "true"
+	if domain_model.onboard_arbitration:
+		joint_coordinator.onboard_arbitration = true
 	joint_coordinator.trace_limit = clampi(str(options.get("joint_trace_limit", "0")).to_int(), 0, 100000)
 	joint_coordinator.seed_value = str(options.get("env_seed", "1")).to_int()
 	var decision_ticks := maxi(1, $Sync.action_repeat)
 	for drone in $"Swarm Controller".drones:
+		if options.has("drone_airspeed_mps"):
+			var nav = drone.get_node("Navigator")
+			nav.flight_speed = maxf(0.0, str(options["drone_airspeed_mps"]).to_float()) * nav.world_units_per_meter
+		drone.battery_reserve_abort = clampf(str(options.get("battery_reserve_abort_threshold", "0")).to_float(), 0.0, 0.99)
+		drone.battery_reserve_mode = str(options.get("battery_reserve_mode", "abort"))
+		if drone.battery_reserve_mode not in ["abort", "return", "land"]:
+			push_error("Unknown battery reserve mode")
+			get_tree().quit(2)
+			return
 		if options.has("battery_seconds"):
 			drone.max_battery = maxf(0.001, str(options["battery_seconds"]).to_float())
 			drone.reset_battery()
 		var controller: Node = drone.get_node("AIController3D")
 		if options.has("coverage_reward_total"):
 			controller.coverage_reward_total = maxf(0.0, str(options["coverage_reward_total"]).to_float())
+		if options.has("obstacle_risk_weight"):
+			controller.obstacle_risk_weight = maxf(0.0, str(options["obstacle_risk_weight"]).to_float())
 		if options.has("collision_penalty"):
 			var penalty := maxf(0.0, str(options["collision_penalty"]).to_float())
 			for property in ["nfz_violation_penalty", "obstacle_collision_penalty", "teammate_collision_penalty"]:
@@ -179,6 +259,7 @@ func configure_training(options: Dictionary) -> void:
 			controller.teammate_collision_penalty = maxf(0.0, str(options["teammate_collision_penalty"]).to_float())
 		controller.graph_observations = mode == "trajectory" and options.get("graph_observations", "false") == "true"
 		controller.configure_actions(mode, predictions, replan_steps, decision_ticks)
+		controller.observation_ages = str(options.get("observation_ages", "false")).to_lower() == "true"
 		controller.adjacent_safety = adjacent_safety
 		controller.penalize_nfz_entry_in_simulation = options.get("nfz_training", "block") == "penalize"
 		controller.patrol_heat_reward_weight = options.get("patrol_heat_reward_weight", str(controller.patrol_heat_reward_weight)).to_float()
@@ -264,7 +345,8 @@ func joint_metrics() -> Dictionary:
 
 func _physics_process(_delta: float) -> void:
 	simulation_physics_ticks += 1
-	if adjacent_safety == "enforce" and is_instance_valid($"Swarm Controller") and not $"Swarm Controller".swarm_failed:
+	domain_model.advance($"Swarm Controller".drones, $GridManager)
+	if adjacent_safety in ["enforce", "estimated"] and is_instance_valid($"Swarm Controller") and not $"Swarm Controller".swarm_failed:
 		joint_coordinator.revalidate($"Swarm Controller", $GridManager)
 
 

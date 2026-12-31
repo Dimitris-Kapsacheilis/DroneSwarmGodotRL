@@ -16,7 +16,7 @@ ROUTE_METRICS = ("contact_fraction", "distance_error", "longest_loss", "reacquis
 EPISODE_STATE = (
     "episode_timesteps", "simulated_seconds",
     "coverage_pct", "patrol_heat_score", "patrol_heat_pct", "patrol_mean_heat_pct", "patrol_mean_cold_pct",
-    "patrol_team_heat_gain", "patrol_revisit_events", "patrol_revisited_pct",
+    "patrol_team_heat_gain", "patrol_revisit_events", "patrol_revisited_pct", "estimated_coverage_pct",
 )
 JOINT_WORLD_METRICS = (
     "joint_raw_conflicts", "joint_predicted_boxes", "joint_predicted_box_only",
@@ -26,8 +26,10 @@ JOINT_WORLD_METRICS = (
     "joint_deadlocks", "joint_differences", "joint_minimum_distance", "joint_ignored_transient_bumpers",
 )
 EPISODE_FIELDS = (
+    "hit_wildlife", "wildlife_proximity_samples", "wildlife_min_clearance",
+    "hit_moving_obstacle", "moving_obstacle_proximity_samples", "moving_obstacle_min_clearance",
     "agent_transitions", "world", "episode", "scenario", "mission", "action_mode",
-    "termination_reason", "mean_drone_return", *EPISODE_STATE,
+    "termination_reason", "mean_drone_return", "domain_episode_record", "domain_geometry_record", "domain_diagnostics", "battery_min_ratio", "battery_reserve_breached", "battery_reserve_abort", "recovery_outcome", "recovery_ticks", "recovery_moves", "timed_command_drops", "timed_command_expirations", "timed_command_deliveries", "motion_safety_interventions", "command_acknowledgments", *EPISODE_STATE,
     *ACTION_COUNTS, *JOINT_WORLD_METRICS, "joint_denials_by_drone", "collision_event", "patrol_drone_heat_gains", "mean_drone_distance", "drone_distances", *ROUTE_METRICS, "layout_hash", "start_state_hash",
 )
 
@@ -72,10 +74,36 @@ class TrainingDiagnostics(BaseCallback):
             mean_drone_return=mean(info["episode"]["r"] for info in group),
         )
         row.update({key: first.get(key, 0) for key in EPISODE_STATE})
+        row["domain_episode_record"] = first.get("domain_episode_record", "")
+        row["domain_geometry_record"] = first.get("domain_geometry_record", "")
+        row["domain_diagnostics"] = first.get("domain_diagnostics", "")
+        row["battery_min_ratio"] = min(info.get("battery_min_ratio", 1.0) for info in group)
+        row["battery_reserve_breached"] = any(info.get("battery_reserve_breached", False) for info in group)
+        row["battery_reserve_abort"] = any(info.get("battery_reserve_abort", False) for info in group)
+        row["recovery_outcome"] = first.get("recovery_outcome", "")
+        row["recovery_ticks"] = first.get("recovery_ticks", 0)
+        row["recovery_moves"] = first.get("recovery_moves", 0)
+        for key in ("timed_command_drops", "timed_command_expirations", "timed_command_deliveries", "motion_safety_interventions"):
+            row[key] = sum(info.get(key, 0) for info in group)
         row.update({key: first.get(key, 0) for key in ROUTE_METRICS})
         row.update({key: first.get(key, "") for key in ("layout_hash", "start_state_hash")})
         row.update({key: sum(info.get(key, 0) for info in group) for key in ACTION_COUNTS})
+        row["hit_wildlife"] = any(info.get("hit_wildlife", False) for info in group)
+        row["wildlife_proximity_samples"] = sum(info.get("wildlife_proximity_samples", 0) for info in group)
+        distances = [info["wildlife_min_clearance"] for info in group if info.get("wildlife_min_clearance", -1) >= 0]
+        row["wildlife_min_clearance"] = min(distances, default=-1)
+        row["hit_moving_obstacle"] = any(info.get("hit_moving_obstacle", False) for info in group)
+        row["moving_obstacle_proximity_samples"] = sum(info.get("moving_obstacle_proximity_samples", 0) for info in group)
+        moving_distances = [info["moving_obstacle_min_clearance"] for info in group if info.get("moving_obstacle_min_clearance", -1) >= 0]
+        row["moving_obstacle_min_clearance"] = min(moving_distances, default=-1)
         row.update({key: first.get(key) for key in JOINT_WORLD_METRICS})
+        row["command_acknowledgments"] = json.dumps([
+            {"counts": info.get("timed_command_ack_counts", {}), "last": info.get("timed_command_last_ack", {}), "received": info.get("timed_command_received_ack", {}),
+             "timeline": info.get("timed_command_timeline", {}),
+             "return_delivered": info.get("timed_ack_delivered", 0), "return_lost": info.get("timed_ack_lost", 0),
+             "return_pending": info.get("timed_ack_pending", 0), "return_timeouts": info.get("timed_ack_timeouts", 0)}
+            for info in group
+        ])
         row["joint_denials_by_drone"] = json.dumps([info.get("joint_denials", 0) for info in group])
         row["collision_event"] = json.dumps(first.get("collision_event", {}))
         gains = [info.get("patrol_drone_heat_gain", 0) for info in group]

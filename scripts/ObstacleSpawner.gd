@@ -5,6 +5,19 @@ extends Node3D
 const SharedArena = preload("res://scripts/airsim/shared_arena.gd")
 const ForestTree = preload("res://scripts/maps/forest_tree.gd")
 
+@export_group("Moving Wildlife")
+@export var moving_wildlife := false
+@export_range(0, 20, 1) var birds := 3
+@export_range(0, 20, 1) var squirrels := 3
+@export_range(0, 20, 1) var deer := 3
+const Wildlife = preload("res://scripts/maps/wildlife.gd")
+var wildlife_episode := 0
+
+@export_group("Moving Encounters")
+@export_enum("off", "mixed", "crossing") var moving_encounters := "off"
+const MovingBox = preload("res://scripts/maps/moving_box.gd")
+var encounter_record: Dictionary = {}
+
 @export_group("Training Map")
 @export_enum("standard", "forest") var training_map := "standard"
 @export var forest_seed := 1
@@ -49,10 +62,13 @@ var shared_arena: Dictionary = {}
 var _shared_root: Node3D
 var _spawn_generation := 0
 var _forest_episode := 0
+var domain_map: Dictionary = {}
+var domain_geometry_record: Dictionary = {}
 
 func reset_forest_sequence(seed_value: int) -> void:
 	forest_seed = seed_value
 	_forest_episode = 0
+	wildlife_episode = 0
 
 func _ready() -> void:
 	if grid_manager:
@@ -62,6 +78,15 @@ func _ready() -> void:
 	spawn_all_obstacles()
 
 func spawn_all_obstacles() -> void:
+	encounter_record.clear()
+	_spawn_static_obstacles()
+	if moving_wildlife and shared_arena.is_empty():
+		_spawn_wildlife()
+	if moving_encounters != "off" and shared_arena.is_empty():
+		_spawn_encounters()
+	wildlife_episode += 1
+
+func _spawn_static_obstacles() -> void:
 	_spawn_generation += 1
 	var generation := _spawn_generation
 	if not shared_arena.is_empty():
@@ -101,6 +126,7 @@ func _remove_forest_ground() -> void:
 		_forest_ground = null
 
 func _spawn_forest() -> void:
+	domain_geometry_record.clear()
 	_remove_forest_ground()
 	if DisplayServer.get_name() != "headless":
 		_forest_ground = MeshInstance3D.new()
@@ -115,15 +141,35 @@ func _spawn_forest() -> void:
 	var forest_rng := RandomNumberGenerator.new()
 	forest_rng.seed = hash("%d:%d" % [forest_seed, 0 if repeat_forest_layout else _forest_episode]) if randomize_forest_each_episode else forest_seed
 	_forest_episode += 1
-	if randomize_forest_each_episode:
+	if randomize_forest_each_episode or not domain_map.is_empty():
 		var count := forest_rng.randi_range(mini(forest_tree_count_min, forest_tree_count_max), maxi(forest_tree_count_min, forest_tree_count_max))
+		if not domain_map.is_empty():
+			count = maxi(1, roundi(count * float(domain_map.count_scale)))
+		var cluster_centers: Array[Vector2] = []
+		if not domain_map.is_empty():
+			for cluster in range(3):
+				cluster_centers.append(Vector2(forest_rng.randf_range(0.15, 0.85) * spawn_box_size.x, forest_rng.randf_range(0.15, 0.85) * spawn_box_size.z))
 		var placed: Array[Vector2] = []
 		var radii: Array[float] = []
 		for i in range(count):
 			var width := forest_rng.randf_range(minf(forest_crown_width_min, forest_crown_width_max), maxf(forest_crown_width_min, forest_crown_width_max))
+			if not domain_map.is_empty():
+				width *= float(domain_map.width_scale)
 			var radius := width * 0.5
 			for attempt in range(100):
 				var point := Vector2(forest_rng.randf_range(radius, spawn_box_size.x - radius), forest_rng.randf_range(radius, spawn_box_size.z - radius))
+				if not domain_map.is_empty() and forest_rng.randf() < float(domain_map.cluster_fraction):
+					var center: Vector2 = cluster_centers[forest_rng.randi_range(0, cluster_centers.size() - 1)]
+					point = (center + Vector2(forest_rng.randfn(), forest_rng.randfn()) * 3.0).clamp(Vector2.ONE * radius, Vector2(spawn_box_size.x - radius, spawn_box_size.z - radius))
+				# Reserve a continuous passage in corridor families. Irregular
+				# families cut a seeded, wavy boundary from the forest footprint.
+				var family := str(domain_map.get("family", "forest"))
+				if family == "corridor" and absf(point.y - spawn_box_size.z * 0.5) < float(domain_map.corridor_half_width) + radius:
+					continue
+				if family == "irregular":
+					var inset := spawn_box_size.z * (0.08 + 0.06 * sin(point.x * 0.45))
+					if point.y > spawn_box_size.z - inset - radius:
+						continue
 				if point.distance_to(Vector2(1.5, 1.5)) <= spawn_safe_radius + radius:
 					continue
 				var clear := true
@@ -134,10 +180,24 @@ func _spawn_forest() -> void:
 				if not clear:
 					continue
 				var height := spawn_box_size.y * forest_rng.randf_range(minf(forest_random_height_min, forest_random_height_max), maxf(forest_random_height_min, forest_random_height_max))
+				if not domain_map.is_empty():
+					height = minf(spawn_box_size.y, height * float(domain_map.height_scale))
 				_add_forest_tree(point.x, point.y, height, width, forest_rng.randf())
 				placed.append(point)
 				radii.append(radius)
 				break
+		if not domain_map.is_empty():
+			_add_domain_terrain(forest_rng, int(domain_map.terrain_patches))
+			domain_geometry_record = {
+				"family": domain_map.get("family", "forest"),
+				"requested_trees": count, "placed_trees": placed.size(),
+				"tree_placement_failures": count - placed.size(),
+				"requested_terrain_patches": int(domain_map.terrain_patches),
+				"placed_terrain_patches": maxi(0, placed_obstacles.size() - placed.size()),
+				"terrain_placement_failures": maxi(0, int(domain_map.terrain_patches) - (placed_obstacles.size() - placed.size())),
+				"corridor_half_width": domain_map.get("corridor_half_width", 0.0),
+				"extent": [spawn_box_size.x, spawn_box_size.y, spawn_box_size.z]
+			}
 		return
 	var x := forest_spacing * 0.5
 	while x < spawn_box_size.x:
@@ -160,14 +220,193 @@ func _spawn_forest() -> void:
 			z += forest_spacing
 		x += forest_spacing
 
+# Low terrain patches vary traversable geometry inside the fixed policy grid.
+func _add_domain_terrain(random: RandomNumberGenerator, count: int) -> void:
+	if not grid_manager:
+		return
+	var size: Vector3i = grid_manager.grid_size
+	var cell: float = grid_manager.cell_size
+	for patch in range(count):
+		var width := random.randi_range(2, 5)
+		var length := random.randi_range(2, 5)
+		var height := random.randi_range(1, 3)
+		for attempt in range(40):
+			if size.x < width + 2 or size.z < length + 2 or size.y < height + 1:
+				return
+			var x := random.randi_range(1, size.x - width - 1)
+			var z := random.randi_range(1, size.z - length - 1)
+			if domain_map.get("family", "") == "corridor" and absf((z + length * 0.5) * cell - spawn_box_size.z * 0.5) < float(domain_map.corridor_half_width) + length * cell * 0.5:
+				continue
+			if Vector2(x, z).distance_to(Vector2(1.5, 1.5)) < spawn_safe_radius + maxf(width, length):
+				continue
+			var clear := true
+			for dx in range(width):
+				for dz in range(length):
+					for y in range(height):
+						if not grid_manager.is_cell_strictly_free(Vector3i(x + dx, y, z + dz)):
+							clear = false
+			if not clear:
+				continue
+			var body := StaticBody3D.new()
+			body.name = "TerrainPatch"
+			body.collision_layer = 2
+			body.collision_mask = 1
+			body.position = Vector3(x + width * 0.5, height * 0.5, z + length * 0.5) * cell
+			var dimensions := Vector3(width, height, length) * cell
+			if DisplayServer.get_name() != "headless":
+				var mesh := MeshInstance3D.new()
+				var box_mesh := BoxMesh.new()
+				box_mesh.size = dimensions
+				mesh.mesh = box_mesh
+				body.add_child(mesh)
+			var collision := CollisionShape3D.new()
+			var box := BoxShape3D.new()
+			box.size = dimensions
+			collision.shape = box
+			body.add_child(collision)
+			body.add_to_group("obstacles")
+			add_child(body)
+			placed_obstacles.append(body)
+			grid_manager.register_obstacle(body)
+			break
+
 func _add_forest_tree(px: float, pz: float, height: float, width: float, variant: float) -> void:
 	var tree := ForestTree.create(height, width, variant)
 	tree.position = Vector3(px, 0, pz)
+	tree.set_meta("wildlife_tree_height", height)
+	tree.set_meta("wildlife_trunk_radius", width * 0.075)
 	tree.add_to_group("obstacles")
 	add_child(tree)
 	placed_obstacles.append(tree)
 	if grid_manager:
 		grid_manager.register_obstacle(tree)
+
+func _spawn_encounters() -> void:
+	# Separate random stream keeps the map and wildlife identical across modes.
+	var random := RandomNumberGenerator.new()
+	random.seed = hash("%d:encounters:%d" % [forest_seed, wildlife_episode])
+	var count := 4 if moving_encounters == "crossing" else random.randi_range(2, 6)
+	var placed := 0
+	if not grid_manager:
+		return
+	for i in range(count):
+		for attempt in range(400):
+			var along_x := random.randf() < 0.5
+			var axis := Vector3.RIGHT if along_x else Vector3.BACK
+			var amplitude := random.randf_range(2.0, 4.0)
+			var dimensions := Vector3(random.randf_range(0.5, 1.2), random.randf_range(0.5, 1.2), random.randf_range(0.5, 1.2))
+			# Crossing lanes span the central flight volume, with varied height and offset.
+			var center := Vector3(
+				random.randf_range(amplitude + 1.5, spawn_box_size.x - amplitude - 1.5),
+				random.randf_range(2.0, maxf(2.0, spawn_box_size.y - 2.0)),
+				random.randf_range(amplitude + 1.5, spawn_box_size.z - amplitude - 1.5))
+			if moving_encounters == "crossing":
+				if attempt < 100:
+					center.y = random.randf_range(2.0, minf(10.0, spawn_box_size.y - 1.5))
+				elif attempt < 250:
+					center.y = random.randf_range(2.0, spawn_box_size.y - 1.5)
+				else:
+					center.y = spawn_box_size.y - 1.5
+			var clear := true
+			# Conservative static/other-lane clearance throughout the entire path.
+			for sample in range(9):
+				var point := center + axis * amplitude * (float(sample) / 4.0 - 1.0)
+				for offset in [Vector3.ZERO, Vector3.UP, Vector3.DOWN, Vector3.LEFT, Vector3.RIGHT, Vector3.FORWARD, Vector3.BACK]:
+					var cell: Vector3i = grid_manager.world_to_grid(point + offset)
+					if not grid_manager.is_cell_strictly_free(cell):
+						clear = false
+						break
+				if not clear:
+					break
+			if not clear:
+				continue
+			var body = MovingBox.new()
+			body.name = "MovingBox%d" % i
+			body.setup(center, axis, amplitude, random.randf_range(1.0, 4.0), random.randf_range(0.0, TAU), dimensions, moving_encounters == "mixed" and i % 2 == 1)
+			add_child(body)
+			body.voxel_grid = grid_manager
+			grid_manager.update_dynamic_obstacle(body)
+			placed_obstacles.append(body)
+			placed += 1
+			break
+	encounter_record = {"requested_moving_boxes": count, "placed_moving_boxes": placed}
+
+## Candidate hover points lie on a future mover path. The swarm still applies
+## its normal static, dynamic and inter-drone spawn clearance checks.
+func encounter_spawn_candidates() -> Array[Vector3]:
+	var candidates: Array[Vector3] = []
+	if moving_encounters != "crossing":
+		return candidates
+	for body in placed_obstacles:
+		if body.get_script() != MovingBox:
+			continue
+		for future in [1.0, 1.5, 2.0, 2.5, 3.0]:
+			var angle: float = body.phase + (body.elapsed + future) * body.angular_speed
+			var point: Vector3 = body.center + body.axis * body.amplitude * sin(angle)
+			if point.distance_to(body.position) > 1.5:
+				candidates.append(point)
+	return candidates
+
+func _spawn_wildlife() -> void:
+	var random := RandomNumberGenerator.new()
+	random.seed = hash("%d:wildlife:%d" % [forest_seed, wildlife_episode])
+	var trees: Array[Node3D] = []
+	for body in placed_obstacles:
+		if body.has_meta("wildlife_tree_height"):
+			trees.append(body)
+	# Standard maps have no forest trees. Add climb hosts when wildlife is enabled.
+	for i in range(maxi(0, squirrels - trees.size())):
+		for attempt in range(100):
+			var point := Vector2(random.randf_range(2.0, spawn_box_size.x - 2.0), random.randf_range(2.0, spawn_box_size.z - 2.0))
+			if point.distance_to(Vector2(1.5, 1.5)) < spawn_safe_radius + 2.0:
+				continue
+			var clear := true
+			for body in placed_obstacles:
+				if Vector2(body.position.x, body.position.z).distance_to(point) < 3.0:
+					clear = false
+					break
+			if not clear:
+				continue
+			_add_forest_tree(point.x, point.y, minf(7.0, spawn_box_size.y * 0.6), 2.0, random.randf())
+			trees.append(placed_obstacles.back())
+			break
+	var climb_trees := trees.duplicate()
+	for i in range(squirrels):
+		if climb_trees.is_empty():
+			break
+		var tree: Node3D = climb_trees.pop_at(random.randi_range(0, climb_trees.size() - 1))
+		var anchor := tree.position + Vector3(float(tree.get_meta("wildlife_trunk_radius")), 0, 0)
+		_add_wildlife("squirrel", anchor, random.randf() * TAU, float(tree.get_meta("wildlife_tree_height")) * 0.58)
+	for kind in ["bird", "deer"]:
+		var count: int = birds if kind == "bird" else deer
+		for i in range(count):
+			# Keep the entire circular path away from the launch corner.
+			var anchor := Vector3.ZERO
+			for attempt in range(80):
+				var candidate := Vector3(random.randf_range(1.0, spawn_box_size.x - 1.0),
+					random.randf_range(3.0, maxf(3.0, spawn_box_size.y - 2.0)) if kind == "bird" else 0.95,
+					random.randf_range(1.0, spawn_box_size.z - 1.0))
+				if Vector2(candidate.x, candidate.z).distance_to(Vector2(1.5, 1.5)) < spawn_safe_radius + 5.0:
+					continue
+				var clear := true
+				for tree in trees:
+					if Vector2(candidate.x, candidate.z).distance_to(Vector2(tree.position.x, tree.position.z)) < 4.5:
+						clear = false
+						break
+				if clear:
+					anchor = candidate
+					break
+			if anchor != Vector3.ZERO:
+				_add_wildlife(kind, anchor, random.randf() * TAU, 1.0)
+
+func _add_wildlife(kind: String, anchor: Vector3, phase: float, top: float) -> void:
+	var animal = Wildlife.new()
+	animal.name = kind.capitalize()
+	animal.setup(kind, anchor, phase, spawn_box_size, top)
+	add_child(animal)
+	animal.set_voxel_grid(grid_manager)
+	placed_obstacles.append(animal)
+	# Dynamic bodies are sensed through the obstacles group and never baked into the static grid.
 
 func _spawn_single_obstacle_guaranteed() -> void:
 	var is_flying = rng.randf() < 0.5

@@ -11,6 +11,29 @@ extends RigidBody3D
 # Battery Configuration
 @export var max_battery: float = 120.0 # Time in seconds until the battery depletes
 var current_battery: float = 120.0
+var domain_model = null
+var _last_energy_speed := 0.0
+var battery_reserve_abort := 0.0
+var battery_reserve_mode := "abort"
+var energy_used := 0.0
+var minimum_charge := 1.0
+var maximum_estimation_error := 0.0
+var minimum_estimated_lower_bound := 1.0
+
+# Illustrative bound for the simulated bias model, expressed as charge fraction.
+const BATTERY_ESTIMATE_UNCERTAINTY := 0.04
+
+func battery_diagnostics() -> Dictionary:
+	var truth := get_battery_ratio()
+	var estimate := float(domain_model.battery_estimate(drone_id, truth)) if domain_model != null else truth
+	var uncertainty := maxf(BATTERY_ESTIMATE_UNCERTAINTY, domain_model.battery_bias_bound) if domain_model != null and domain_model.has_source("battery") else 0.0
+	return {
+		"true_charge": truth, "estimated_charge": estimate,
+		"uncertainty": uncertainty, "estimated_lower_bound": maxf(0.0, estimate - uncertainty),
+		"energy_used": energy_used, "minimum_charge": minimum_charge,
+		"maximum_estimation_error": maximum_estimation_error,
+		"minimum_estimated_lower_bound": minimum_estimated_lower_bound
+	}
 
 signal collided(collider: Node)
 var last_collision_source := ""
@@ -207,7 +230,19 @@ func get_battery_ratio() -> float:
 	return clampf(current_battery / max_battery, 0.0, 1.0)
 
 func reset_battery() -> void:
-	current_battery = max_battery
+	_last_energy_speed = 0.0
+	current_battery = max_battery * (domain_model.initial_charge(drone_id) if domain_model != null else 1.0)
+	energy_used = 0.0
+	minimum_charge = get_battery_ratio()
+	maximum_estimation_error = 0.0
+	minimum_estimated_lower_bound = float(battery_diagnostics().estimated_lower_bound)
+	_update_battery_diagnostics()
+
+func _update_battery_diagnostics() -> void:
+	var d := battery_diagnostics()
+	minimum_charge = minf(minimum_charge, d.true_charge)
+	maximum_estimation_error = maxf(maximum_estimation_error, absf(float(d.estimated_charge) - float(d.true_charge)))
+	minimum_estimated_lower_bound = minf(minimum_estimated_lower_bound, d.estimated_lower_bound)
 
 func get_rl_observation() -> Dictionary:
 	return {
@@ -226,7 +261,24 @@ func set_boids_data(drones_list: Array[Drone]) -> void:
 	all_drones = drones_list
 
 func _physics_process(delta: float) -> void:
-	current_battery = maxf(current_battery - delta, 0.0)
+	var drain := 1.0
+	var navigator = get_node_or_null("Navigator")
+	if navigator != null and navigator.get("landed") == true:
+		return
+	if domain_model != null:
+		var nav = get_node_or_null("Navigator")
+		var moving: bool = nav != null and nav.has_target
+		var climbing: bool = moving and nav.current_target_pos.y > global_position.y + 0.001
+		var direction: Vector3 = (nav.current_target_pos - global_position).normalized() if moving else Vector3.ZERO
+		var speed: float = nav.velocity.length() if nav != null else 0.0
+		var nominal_speed: float = maxf(nav.flight_speed, 0.001) if nav != null else 1.0
+		var acceleration_fraction := clampf((speed - _last_energy_speed) / nominal_speed, 0.0, 1.0)
+		_last_energy_speed = speed
+		drain = domain_model.energy_scale(drone_id, moving, climbing, global_position, direction, acceleration_fraction)
+	var previous_battery := current_battery
+	current_battery = maxf(current_battery - delta * drain, 0.0)
+	energy_used += previous_battery - current_battery
+	_update_battery_diagnostics()
 
 	if ai_controller != null and "needs_reset" in ai_controller:
 		if ai_controller.needs_reset:

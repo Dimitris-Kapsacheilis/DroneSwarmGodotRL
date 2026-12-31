@@ -89,6 +89,22 @@ class ContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "interfaces"):
             validate_contract(enforced, newer)
 
+    def test_domain_version_is_checked_and_legacy_is_compatible(self):
+        world = dict.fromkeys(INTERFACE_FIELDS, 1)
+        world["domain_randomization_version"] = "exploratory_v1"
+        current = make_contract([world], (138,), "actions", identify_source=False)
+        old = copy.deepcopy(current)
+        del old["interfaces"][0]["domain_randomization_version"]
+        validate_contract(old, current)
+        changed = copy.deepcopy(current)
+        changed["interfaces"][0]["domain_randomization_version"] = "exploratory_v2"
+        with self.assertRaisesRegex(ValueError, "interfaces"):
+            validate_contract(current, changed)
+        newer = copy.deepcopy(changed)
+        newer["interfaces"][0]["domain_randomization_version"] = "exploratory_v3"
+        with self.assertRaisesRegex(ValueError, "interfaces"):
+            validate_contract(changed, newer)
+
     def test_interrupted_save_does_not_replace_or_index(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

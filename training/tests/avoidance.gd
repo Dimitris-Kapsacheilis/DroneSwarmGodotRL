@@ -33,9 +33,9 @@ func _check_avoidance() -> void:
 
 	var obs: Array[float] = controller.get_obs()["obs"]
 	var observations_ok := (
-		is_equal_approx(obs[17], 1.5 / 30.0) and obs[18] == 0.0 and obs[19] == 0.0
-		and is_equal_approx(obs[27], 4.0 / 30.0) and is_equal_approx(obs[52], 3.5 / 30.0)
-		and obs[74] < 0.0 and obs[76] < 0.0 and obs[85] < 0.0 and obs[86] > 0.0
+		is_equal_approx(obs[20], 1.5 / 30.0) and obs[21] == 0.0 and obs[22] == 0.0
+		and is_equal_approx(obs[30], 4.0 / 30.0) and is_equal_approx(obs[55], 3.5 / 30.0)
+		and obs[77] < 0.0 and obs[79] < 0.0 and obs[88] < 0.0 and obs[89] > 0.0
 	)
 	controller.set_action({"flight_waypoint": 0}) # NFZ along +X.
 	controller.set_action({"flight_waypoint": 2}) # Obstacle along +Y.

@@ -57,6 +57,10 @@ var _obs_space_training: Array[Dictionary] = []
 
 # Called when the node enters the scene tree for the first time.
 func _ready():
+	# The local random forest viewer drives the real navigators directly.
+	if get_parent().has_method("is_random_forest_view") and get_parent().is_random_forest_view():
+		process_mode = Node.PROCESS_MODE_DISABLED
+		return
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	# Collect the transition after this tick's drone and grid updates.
 	process_physics_priority = 100

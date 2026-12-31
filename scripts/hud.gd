@@ -27,8 +27,147 @@ var step_stats: Label
 var created_drone_checkboxes: Dictionary = {}
 var _is_updating_toggles: bool = false
 
+var fast_speed_toggle: CheckButton
+var realistic_speed := 10.0
+var fast_speed := 100.0
+
+var domain_panel: VBoxContainer
+var domain_button: Button
+var live_enabled: CheckButton
+var saved_domain_settings: Dictionary = {}
+var live_status: Label
+var live_checks: Dictionary = {}
+var live_sliders: Dictionary = {}
+
+func _domain_world():
+	return grid_manager.get_parent() if is_instance_valid(grid_manager) else null
+
+func _setup_domain_controls() -> void:
+	var world = _domain_world()
+	if world == null or not world.has_method("get_domain_model"):
+		return
+	var box := VBoxContainer.new()
+	add_child(box)
+	box.anchor_left = 1.0
+	box.anchor_right = 1.0
+	box.offset_left = -280
+	box.offset_right = -12
+	box.offset_top = 12
+	domain_button = Button.new()
+	domain_button.text = "Domain randomization ▾"
+	box.add_child(domain_button)
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size = Vector2(260, 360)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	box.add_child(scroll)
+	scroll.hide()
+	domain_button.pressed.connect(func(): scroll.visible = not scroll.visible)
+	domain_panel = VBoxContainer.new()
+	domain_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(domain_panel)
+	live_enabled = CheckButton.new()
+	live_enabled.text = "Enable live overrides"
+	domain_panel.add_child(live_enabled)
+	live_enabled.toggled.connect(_toggle_live_domain)
+	var model = world.get_domain_model()
+	for source: String in ["localization", "sensing", "communications", "motion", "wind", "map", "battery"]:
+		var check := CheckButton.new()
+		check.text = source.capitalize()
+		domain_panel.add_child(check)
+		live_checks[source] = check
+		check.toggled.connect(_set_live_source.bind(source))
+		var label := Label.new()
+		domain_panel.add_child(label)
+		var slider := HSlider.new()
+		slider.min_value = 0
+		slider.max_value = 30.0 if source == "wind" else 1.5
+		slider.step = 0.05
+		slider.value = 5.0 if source == "wind" else 1.0
+		label.text = "Wind 5.00 m/s" if source == "wind" else "Strength 1.00"
+		domain_panel.add_child(slider)
+		live_sliders[source] = slider
+		slider.value_changed.connect(_set_live_strength.bind(source, label))
+	var restart := Button.new()
+	restart.text = "Restart to apply map changes"
+	domain_panel.add_child(restart)
+	restart.pressed.connect(_restart_live_domain)
+	var wind_visual_toggle := CheckButton.new()
+	wind_visual_toggle.text = "Show wind particles"
+	wind_visual_toggle.button_pressed = true
+	domain_panel.add_child(wind_visual_toggle)
+	wind_visual_toggle.toggled.connect(func(visible: bool):
+		var visuals = _domain_world().get_node_or_null("WindVisuals") if _domain_world() else null
+		if visuals:
+			visuals.visible = visible
+	)
+	live_status = Label.new()
+	live_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	domain_panel.add_child(live_status)
+	live_status.text = "Enable overrides to experiment. Enabling restarts the episode."
+	for source: String in live_checks:
+		live_checks[source].set_pressed_no_signal(model.enabled and model.sources.has(source))
+		_set_live_controls(false)
+
+func _set_live_controls(enabled: bool) -> void:
+	for source in live_checks:
+		live_checks[source].disabled = not enabled
+		live_sliders[source].editable = enabled
+
+func _toggle_live_domain(enabled: bool) -> void:
+	var world = _domain_world()
+	if world == null:
+		return
+	var model = world.get_domain_model()
+	if enabled:
+		saved_domain_settings = {"enabled": model.enabled, "severity": model.severity, "clean_fraction": model.clean_fraction, "sources": model.sources.duplicate()}
+		model.live_mode = true
+		model.enabled = true
+		model.severity = 1.0
+		model.clean_fraction = 0.0
+		model.sources.clear()
+		for source: String in live_checks:
+			if live_checks[source].button_pressed:
+				model.sources.append(source)
+			model.live_strength[source] = live_sliders[source].value
+	else:
+		model.live_mode = false
+		if not saved_domain_settings.is_empty():
+			model.enabled = saved_domain_settings.enabled
+			model.severity = saved_domain_settings.severity
+			model.clean_fraction = saved_domain_settings.clean_fraction
+			model.sources = saved_domain_settings.sources.duplicate()
+		model.live_strength.clear()
+	_set_live_controls(enabled)
+	_restart_live_domain()
+
+func _set_live_source(enabled: bool, source: String) -> void:
+	var model = _domain_world().get_domain_model()
+	if enabled and not model.sources.has(source):
+		model.sources.append(source)
+	elif not enabled:
+		model.sources.erase(source)
+	if source == "map":
+		live_status.text = "Restart to apply map changes."
+
+func _set_live_strength(value: float, source: String, label: Label) -> void:
+	label.text = ("Wind %.2f m/s" % value) if source == "wind" else ("Strength %.2f" % value)
+	var model = _domain_world().get_domain_model()
+	if not model.live_mode:
+		return
+	model.live_strength[source] = value
+	model.apply_live_parameters()
+	if source == "map":
+		live_status.text = "Restart to apply map changes."
+
+func _restart_live_domain() -> void:
+	var world = _domain_world()
+	if world != null:
+		world.get_node("Swarm Controller").reset_environment()
+		live_status.text = "Episode restarted."
+
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	_setup_domain_controls.call_deferred()
 	step_stats = Label.new()
 	step_stats.add_theme_constant_override("outline_size", 4)
 	step_stats.text = "Physics ticks 0\nDecisions (team) 0"
@@ -43,10 +182,13 @@ func _ready() -> void:
 
 	# 1. Setup Speed Slider
 	if speed_slider != null:
+		fast_speed_toggle = CheckButton.new()
+		fast_speed_toggle.text = "High speed (simulation)"
+		speed_slider.get_parent().add_child(fast_speed_toggle)
+		fast_speed_toggle.toggled.connect(_toggle_high_speed)
 		speed_slider.value_changed.connect(_on_speed_slider_changed)
-		_update_drone_speeds(speed_slider.value)
-		if speed_label != null:
-			speed_label.text = "Drone Speed: %.0f" % speed_slider.value
+		_sync_speed_display.call_deferred()
+
 
 	# 2. Setup Checkboxes
 	_setup_trail_toggle_ui()
@@ -171,19 +313,54 @@ func _on_layout_selected(index: int) -> void:
 # SPEED SLIDER LOGIC
 # =====================================================
 
+# Read the scene configuration without changing checkpoint dynamics on startup.
+func _sync_speed_display() -> void:
+	var value := 100.0
+	for drone in get_tree().get_nodes_in_group("drones"):
+		var nav = drone.get_node_or_null("Navigator")
+		if nav != null:
+			var scale_factor := float(nav.world_units_per_meter)
+			value = float(nav.flight_speed) / maxf(scale_factor, 0.001)
+			break
+	var high_speed := value > 100.0
+	fast_speed_toggle.set_pressed_no_signal(high_speed)
+	speed_slider.set_block_signals(true)
+	speed_slider.min_value = 0.0
+	speed_slider.max_value = maxf(1000.0, value) if high_speed else 100.0
+	speed_slider.step = 0.5
+	speed_slider.value = value
+	speed_slider.set_block_signals(false)
+	if high_speed:
+		fast_speed = value
+	else:
+		realistic_speed = value
+	speed_label.text = ("Simulation speed: %.1f m/s" if high_speed else "Drone airspeed: %.1f m/s") % value
+
+func _toggle_high_speed(enabled: bool) -> void:
+	speed_slider.set_block_signals(true)
+	speed_slider.max_value = 1000.0 if enabled else 100.0
+	speed_slider.value = fast_speed if enabled else realistic_speed
+	speed_slider.set_block_signals(false)
+	_on_speed_slider_changed(speed_slider.value)
+
 func _on_speed_slider_changed(value: float) -> void:
+	var high_speed := fast_speed_toggle != null and fast_speed_toggle.button_pressed
+	if high_speed:
+		fast_speed = value
+	else:
+		realistic_speed = value
 	if speed_label != null:
-		speed_label.text = "Drone Speed: %.0f" % value
+		speed_label.text = ("Simulation speed: %.1f m/s" if high_speed else "Drone airspeed: %.1f m/s") % value
 	_update_drone_speeds(value)
 
 func _update_drone_speeds(new_speed: float) -> void:
-	var drones = get_tree().get_nodes_in_group("drones")
-	for drone in drones:
+	for drone in get_tree().get_nodes_in_group("drones"):
 		if "flight_speed" in drone:
 			drone.flight_speed = new_speed
 		for child in drone.get_children():
 			if "flight_speed" in child:
-				child.flight_speed = new_speed
+				var scale_factor := float(child.get("world_units_per_meter")) if "world_units_per_meter" in child else 1.0
+				child.flight_speed = new_speed * scale_factor
 
 # =====================================================
 # DYNAMIC TRAIL CHECKBOX UI

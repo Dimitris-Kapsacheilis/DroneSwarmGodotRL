@@ -1,6 +1,10 @@
 
 extends AIController3D
 
+const drone_observations = preload("res://scripts/drone_observations.gd")
+const drone_safety = preload("res://scripts/drone_safety.gd")
+const drone_rewards = preload("res://scripts/drone_rewards.gd")
+const drone_episode_metrics = preload("res://scripts/drone_episode_metrics.gd")
 const Drone = preload("res://scripts/drone.gd")
 
 # ============================================================
@@ -40,6 +44,8 @@ var _decision_ticks := 1
 const LOCAL_STEP_CELLS := 2
 var action_mode := "trajectory"
 var graph_observations := false
+var observation_ages := false
+const OBSERVATION_AGE_SCALE_TICKS := 120.0
 
 @export var mpc_prediction_seconds: float = 2.5
 @export var mpc_base_clearance: float = 0.65
@@ -100,6 +106,8 @@ var last_minimum_clearance: float = INF
 @export var enable_active_safety_abort: bool = true
 
 @export var critical_obstacle_radius: float = 1.5
+## Conservative sphere enclosing the default drone collision box, including its offset.
+@export var safety_drone_radius: float = 0.89
 @export var critical_teammate_radius: float = 1.0
 @export var obstacle_danger_radius: float = 4.0
 @export var teammate_danger_radius: float = 3.0
@@ -120,13 +128,16 @@ var penalize_nfz_entry_in_simulation := false
 @export var max_tracked_teammates: int = 3
 
 @export var max_velocity_reference: float = 100.0
+## Relative obstacle speed scale for normal flight in world units per second.
+@export var obstacle_velocity_reference: float = 20.0
 @export var max_distance_reference: float = 30.0
 @export var prediction_horizon_seconds: float = 2.5
 
 
 func get_expected_observation_size() -> int:
+	var age_size := 1 + max_tracked_teammates if observation_ages else 0
 	var original_size: int = (
-		8
+		11
 		+ max_tracked_frontiers * 3
 		+ max_tracked_nfz * 3
 		+ max_tracked_obstacles * 8
@@ -138,7 +149,7 @@ func get_expected_observation_size() -> int:
 		original_size += 12
 	if action_mode == "trajectory":
 		# Each plan entry is XYZ plus status. Also include heading/busy and six boundary distances.
-		return original_size + (max_tracked_teammates + 1) * mpc_prediction_horizon * 4 + 7 + 12 + 6 + (max_tracked_teammates if graph_observations else 0)
+		return original_size + (max_tracked_teammates + 1) * mpc_prediction_horizon * 4 + 7 + 12 + 6 + (max_tracked_teammates if graph_observations else 0) + age_size
 
 	var teammate_prediction_size: int = (
 		max_tracked_teammates
@@ -149,7 +160,7 @@ func get_expected_observation_size() -> int:
 	var route_features := 3 * _categorical_action_count() if action_mode == "bounded_routes" else 0
 	if action_mode == "adjacent26":
 		route_features = 27
-	return original_size + teammate_prediction_size + 7 + route_features
+	return original_size + teammate_prediction_size + 7 + route_features + age_size
 
 
 # ============================================================
@@ -198,6 +209,8 @@ var _previous_revisit_events := 0
 @export var obstacle_proximity_weight: float = 0.80
 @export var obstacle_closing_penalty_weight: float = 0.95
 @export var transit_near_miss_weight: float = 0.80
+## Optional simulator-truth obstacle cost per reward tick. Zero preserves legacy rewards.
+@export_range(0.0, 10.0, 0.01) var obstacle_risk_weight: float = 0.0
 
 @export var teammate_proximity_weight: float = 0.35
 @export var teammate_closing_penalty_weight: float = 0.30
@@ -226,6 +239,12 @@ var previous_discovered_voxels: int = 0
 
 var violated: bool = false
 var hit_obstacle: bool = false
+var hit_wildlife := false
+var wildlife_near_ticks := 0
+var wildlife_min_clearance := INF
+var moving_obstacle_near_samples := 0
+var moving_obstacle_min_clearance := INF
+var hit_moving_obstacle := false
 var hit_teammate: bool = false
 var battery_depleted: bool = false
 
@@ -341,6 +360,7 @@ func _has_property(object: Object, property_name: String) -> bool:
 # ============================================================
 
 func _physics_process(_delta: float) -> void:
+	deliver_timed_acknowledgments()
 	if done or violated or hit_obstacle or hit_teammate or battery_depleted:
 		return
 
@@ -352,6 +372,31 @@ func _physics_process(_delta: float) -> void:
 		return
 
 	var drone_pos: Vector3 = drone.global_position
+	# Sample at 10 Hz on a 60 Hz simulation. Distances are measured to
+	# wildlife boxes, and only recorded within the 8-unit sensing radius.
+	if Engine.get_physics_frames() % 6 == 0:
+		var closest_wildlife := INF
+		var closest_moving := INF
+		for body in get_tree().get_nodes_in_group("obstacles"):
+			if body.has_method("distance_to_surface") and drone_pos.distance_squared_to(body.global_position) < 64.0:
+				closest_wildlife = minf(closest_wildlife, body.distance_to_surface(drone_pos))
+			if body.is_in_group("moving_obstacles") and drone_pos.distance_squared_to(body.global_position) < 64.0:
+				var distance: float = drone_pos.distance_to(body.global_position)
+				if body.has_method("distance_to_surface"):
+					distance = body.distance_to_surface(drone_pos)
+				else:
+					var tag := body.get_node_or_null("ObstacleTag")
+					if tag is ObstacleTag:
+						distance = maxf(0.0, distance - tag.bounding_radius)
+				closest_moving = minf(closest_moving, distance)
+		if is_finite(closest_wildlife):
+			wildlife_min_clearance = minf(wildlife_min_clearance, closest_wildlife)
+			if closest_wildlife < 2.0:
+				wildlife_near_ticks += 1
+		if is_finite(closest_moving):
+			moving_obstacle_min_clearance = minf(moving_obstacle_min_clearance, closest_moving)
+			if closest_moving < 2.0:
+				moving_obstacle_near_samples += 1
 
 	# Battery monitoring.
 	if _has_property(drone, "current_battery"):
@@ -365,6 +410,24 @@ func _physics_process(_delta: float) -> void:
 				)
 
 			return
+
+	# Optional simulation contingency. It ends the trial before depletion.
+	if drone.battery_reserve_abort > 0.0:
+		var estimated_charge: float = _get_battery_ratio()
+		if drone.domain_model != null:
+			estimated_charge = drone.battery_diagnostics().estimated_lower_bound
+		if estimated_charge <= drone.battery_reserve_abort:
+			if drone.battery_reserve_mode in ["return", "land"] and is_instance_valid(swarm_controller):
+				if not swarm_controller.is_recovering():
+					swarm_controller.begin_recovery(drone.drone_id, drone.battery_reserve_mode == "land")
+					cancel_pending_timed_command()
+					return
+			else:
+				if is_instance_valid(navigator):
+					navigator.cancel_current_target()
+				if is_instance_valid(swarm_controller) and not swarm_controller.swarm_failed:
+					swarm_controller.trigger_swarm_failure("Reserve Abort (" + drone.name + ")", actions_taken)
+				return
 
 	# NFZ monitoring.
 	if (enable_nfz_detection or penalize_nfz_entry_in_simulation) and _is_inside_any_nfz(drone_pos):
@@ -384,6 +447,8 @@ func _physics_process(_delta: float) -> void:
 
 	if (
 		enable_active_safety_abort
+		# Estimated modes revalidate through delivered occupancy in the coordinator.
+		and adjacent_safety != "estimated"
 		and is_instance_valid(navigator)
 		and _navigator_has_target()
 	):
@@ -452,6 +517,8 @@ func _on_drone_collided(collider: Node) -> void:
 
 	else:
 		hit_obstacle = true
+		hit_wildlife = collider.has_method("distance_to_surface")
+		hit_moving_obstacle = collider.is_in_group("moving_obstacles")
 
 		var obstacle_type: String = _resolve_obstacle_type(collider)
 
@@ -514,28 +581,17 @@ func _check_imminent_obstacle_danger(drone_pos: Vector3) -> void:
 		):
 			should_abort = true
 
-	# Dynamic obstacle safety.
+	# Forecast the next portion of the commanded edge in the moving body's
+	# frame. The old center-line test missed obstacles entering the edge.
 	if not should_abort:
-		for obstacle in _get_obstacles():
-			var obstacle_pos: Vector3 = obstacle.global_position
-
-			if drone_pos.distance_to(obstacle_pos) > obstacle_danger_radius:
-				continue
-
-			var closest: Vector3 = Geometry3D.get_closest_point_to_segment(
-				obstacle_pos,
-				drone_pos,
-				target_pos
-			)
-
-			var clearance: float = obstacle_pos.distance_to(closest)
-
-			if clearance < critical_obstacle_radius and (flight_vector.dot(drone_pos - obstacle_pos) <= 0.0 or drone_pos.distance_to(obstacle_pos) >= critical_obstacle_radius):
-				should_abort = true
-				break
+		var seconds := minf(1.0, flight_vector.length() / maxf(navigator.effective_speed(), 0.001))
+		var end := drone_pos + flight_vector.limit_length(navigator.effective_speed() * seconds)
+		var margin := _evaluate_dynamic_clearance(drone_pos, end, 0, _get_obstacles(), [],
+			maxf(seconds, Engine.time_scale / Engine.physics_ticks_per_second), critical_obstacle_radius)
+		should_abort = margin.y < 0.0
 
 	# Teammate safety.
-	if not should_abort and enable_teammate_collision and adjacent_safety != "enforce":
+	if not should_abort and enable_teammate_collision and adjacent_safety not in ["enforce", "estimated"]:
 		for teammate in _get_teammates():
 			var team_pos: Vector3 = teammate.global_position
 
@@ -559,6 +615,7 @@ func _check_imminent_obstacle_danger(drone_pos: Vector3) -> void:
 
 
 func _on_navigation_cancelled(blocked: bool) -> void:
+	cancel_pending_timed_command()
 	pending_waypoints.clear()
 	pending_waypoint_index = 0
 	executing_mpc_batch = false
@@ -633,7 +690,147 @@ func configure_actions(mode: String, prediction_horizon: int, execution_steps: i
 # ============================================================
 
 func is_ready_for_decision() -> bool:
-	return not done and not needs_reset and not executing_mpc_batch and not _navigator_has_target()
+	if is_instance_valid(swarm_controller) and swarm_controller.is_recovering():
+		return false
+	return not done and not needs_reset and _awaiting_ack_id < 0 and pending_timed_command.is_empty() and not executing_mpc_batch and not _navigator_has_target()
+
+func cancel_pending_timed_command() -> void:
+	ack_timed_command("cancelled")
+	pending_timed_command.clear()
+
+var pending_timed_command: Dictionary = {}
+var timed_command_drops := 0
+var timed_command_expirations := 0
+var timed_command_deliveries := 0
+var timed_command_ack_counts := {"queued": 0, "received": 0, "accepted": 0, "started": 0, "completed": 0, "denied": 0, "expired": 0, "dropped": 0, "cancelled": 0}
+var timed_command_last_ack: Dictionary = {}
+var timed_command_timeline: Dictionary = {}
+
+func record_realized_motion() -> void:
+	if _active_timed_id >= 0 and timed_command_timeline.has("started") and not timed_command_timeline.has("realized_motion"):
+		timed_command_timeline["realized_motion"] = drone.domain_model.tick
+
+var timed_command_received_ack: Dictionary = {}
+var timed_ack_packets: Array = []
+var timed_ack_lost := 0
+var timed_ack_delivered := 0
+var _timed_ack_sequence := 0
+var _received_ack_sequence := -1
+var _timed_sequence := 0
+var _active_timed_id := -1
+const ACK_GRACE_TICKS := 8
+var _awaiting_ack_id := -1
+var _ack_deadline := -1
+var timed_ack_timeouts := 0
+
+func ack_timed_command(status: String) -> void:
+	if _active_timed_id < 0 or not timed_command_ack_counts.has(status):
+		return
+	timed_command_ack_counts[status] += 1
+	var model = drone.domain_model if is_instance_valid(drone) else null
+	timed_command_last_ack = {"id": _active_timed_id, "status": status,
+		"session": model.episode_seed if model != null else 0, "tick": model.tick if model != null else 0}
+	if status in ["accepted", "started", "completed", "denied", "expired", "cancelled"]:
+		timed_command_timeline[status] = model.tick if model != null else 0
+	# Local lifecycle records are distinct from acknowledgments returned over
+	# the simulated link. A dropped command has no remote acknowledgment.
+	if model != null and model.has_source("communications") and status not in ["queued", "dropped"]:
+		_timed_ack_sequence += 1
+		var packet := timed_command_last_ack.duplicate(true)
+		packet["sequence"] = _timed_ack_sequence
+		packet["due"] = model.tick + 1 + mini(3, int(model.draw("ack_delay", drone.drone_id, _timed_ack_sequence) * 4.0))
+		if model.draw("ack_loss", drone.drone_id, _timed_ack_sequence) < float(model.vehicles[drone.drone_id].link_loss):
+			timed_ack_lost += 1
+		else:
+			timed_ack_packets.append(packet)
+	if status in ["completed", "denied", "expired", "dropped", "cancelled"]:
+		if _awaiting_ack_id == _active_timed_id and model != null:
+			_ack_deadline = model.tick + ACK_GRACE_TICKS
+		_active_timed_id = -1
+
+func deliver_timed_acknowledgments() -> void:
+	var model = drone.domain_model if is_instance_valid(drone) else null
+	if model == null:
+		return
+	var pending: Array = []
+	for packet: Dictionary in timed_ack_packets:
+		if int(packet.session) != model.episode_seed:
+			continue
+		if int(packet.due) > model.tick:
+			pending.append(packet)
+			continue
+		timed_ack_delivered += 1
+		if int(packet.sequence) > _received_ack_sequence:
+			_received_ack_sequence = int(packet.sequence)
+			timed_command_received_ack = packet.duplicate(true)
+			if int(packet.get("id", -1)) == _awaiting_ack_id and packet.status in ["completed", "denied", "expired", "cancelled"]:
+				_awaiting_ack_id = -1
+				_ack_deadline = -1
+	timed_ack_packets = pending
+	if _awaiting_ack_id >= 0 and _ack_deadline >= 0 and model.tick > _ack_deadline:
+		timed_ack_timeouts += 1
+		_awaiting_ack_id = -1
+		_ack_deadline = -1
+
+# The coordinator calls this only for a newly received policy decision.
+func queue_timed_command(action) -> bool:
+	var model = drone.domain_model
+	if action_mode != "adjacent26" or model == null or not model.has_source("communications") or adjacent_safety not in ["enforce", "estimated"]:
+		return false
+	if _awaiting_ack_id >= 0:
+		return true
+	if not pending_timed_command.is_empty():
+		return true
+	var id: int = drone.drone_id
+	var delay := 1 + mini(3, int(model.draw("command_delay", id, model.tick) * 4.0))
+	# Inference occupies simulated time even when Python itself is paused.
+	var inference_ticks := 1 + mini(3, int(model.draw("inference_duration", id, model.tick) * 4.0))
+	timed_command_timeline = {"capture": model.tick, "inference_start": model.tick,
+		"inference_finish": model.tick + inference_ticks, "issue": model.tick + inference_ticks}
+	var dropped: bool = model.draw("command_loss", id, model.tick) < float(model.vehicles[id].link_loss)
+	var saved = action.duplicate(true) if action is Array or action is Dictionary else action
+	_timed_sequence += 1
+	_active_timed_id = _timed_sequence
+	_awaiting_ack_id = _active_timed_id
+	# A dropped command has no return acknowledgment. Bound that wait as
+	# soon as the request is queued.
+	_ack_deadline = model.tick + inference_ticks + delay + 2 + ACK_GRACE_TICKS if dropped else -1
+	ack_timed_command("queued")
+	pending_timed_command = {"session": model.episode_seed, "action": saved, "due": model.tick + inference_ticks + delay,
+		"capture": model.tick, "inference_start": model.tick,
+		"inference_finish": model.tick + inference_ticks, "issue": model.tick + inference_ticks,
+		"deadline": model.tick + inference_ticks + delay + 2, "dropped": dropped}
+	return true
+
+# Call before arbitration. A returned action is always revalidated at its
+# execution position. Empty means the command is still in transit or absent.
+func take_timed_command() -> Dictionary:
+	if pending_timed_command.is_empty():
+		return {}
+	var model = drone.domain_model
+	if model == null or not model.has_source("communications"):
+		cancel_pending_timed_command()
+		return {}
+	if model.episode_seed != int(pending_timed_command.session) or model.tick < int(pending_timed_command.capture):
+		cancel_pending_timed_command()
+		return {}
+	if model.tick < int(pending_timed_command.due):
+		return {}
+	var result := pending_timed_command.duplicate(true)
+	if not result.dropped:
+		timed_command_timeline["receipt"] = model.tick
+	pending_timed_command.clear()
+	result["expired"] = model.tick > int(result.deadline)
+	if result.dropped:
+		timed_command_drops += 1
+		ack_timed_command("dropped")
+	elif result.expired:
+		timed_command_expirations += 1
+		ack_timed_command("expired")
+	else:
+		timed_command_deliveries += 1
+		ack_timed_command("received")
+	return result
 
 
 var adjacent_safety := "legacy"
@@ -646,16 +843,32 @@ var joint_max_denial_streak := 0
 func adjacent_proposal(action) -> Dictionary:
 	var values := _extract_action_values(action)
 	var start: Vector3 = drone.global_position
+	if adjacent_safety == "estimated" and drone.domain_model != null:
+		start = drone.domain_model.estimated_position(drone.drone_id, start)
 	if values.size() != 1 or values[0] != floor(values[0]) or values[0] < 0 or values[0] > 26:
 		return {"valid": false, "start": start, "values": values, "reason": "malformed"}
 	var index := int(values[0])
-	var cell := _get_current_grid_pos()
+	var cell: Vector3i = grid_manager.world_to_grid(start)
 	var target := cell + _adjacent_offset(index)
 	if target == cell:
-		return {"valid": true, "hold": true, "start": start, "values": values, "reason": "hold"}
-	if grid_manager.trace_direct_cells(cell, target, penalize_nfz_entry_in_simulation).is_empty():
+		if adjacent_safety == "estimated":
+			# Only delivered occupancy is available. It contains no velocity.
+			var known_safe := grid_manager.policy_cell_free(cell, penalize_nfz_entry_in_simulation, drone.drone_id)
+			return {"valid": known_safe, "hold": true, "start": start, "values": values,
+				"reason": "hold" if known_safe else "hold_unknown_or_occupied"}
+		var hold_seconds := maxi(_decision_ticks, 1) * Engine.time_scale / Engine.physics_ticks_per_second
+		var hold_margin := _evaluate_dynamic_clearance(start, start, 0, _get_obstacles(), [],
+			hold_seconds)
+		return {"valid": hold_margin.y >= 0.0, "hold": true, "start": start, "values": values,
+			"reason": "hold" if hold_margin.y >= 0.0 else "incoming_obstacle"}
+	if (adjacent_safety == "estimated" and not grid_manager.policy_trace_safe(cell, target, penalize_nfz_entry_in_simulation, drone.drone_id)) or (adjacent_safety != "estimated" and grid_manager.trace_direct_cells(cell, target, penalize_nfz_entry_in_simulation).is_empty()):
 		return {"valid": false, "start": start, "values": values, "reason": "static"}
 	var end: Vector3 = grid_manager.grid_to_world(target)
+	if adjacent_safety == "estimated":
+		# Static obstacles are represented by the delivered voxel map. The joint
+		# coordinator checks peer geometry separately using received estimates.
+		return {"valid": true, "hold": false, "start": start, "end": end,
+			"legacy_valid": true, "values": values, "reason": "move"}
 	var obstacle_margin := _evaluate_dynamic_clearance(start, end, 0, _get_obstacles(), [])
 	var legacy_margin := _evaluate_dynamic_clearance(start, end, 0, _get_obstacles(), _get_teammates())
 	return {"valid": obstacle_margin.y >= 0.0, "hold": false, "start": start,
@@ -687,7 +900,7 @@ func set_action(action, decoded_values = null) -> void:
 		_prev_nearest_obstacle_dist = _current_nearest_obstacle_dist
 		_transit_min_obstacle_dist = INF
 
-	if joint_wait and adjacent_safety == "enforce":
+	if joint_wait and adjacent_safety in ["enforce", "estimated"]:
 		joint_denials += 1
 		joint_denial_streak += 1
 		joint_max_denial_streak = maxi(joint_max_denial_streak, joint_denial_streak)
@@ -724,6 +937,8 @@ func set_action(action, decoded_values = null) -> void:
 			_reject_move()
 			return
 		var cell := _get_current_grid_pos()
+		if adjacent_safety == "estimated" and drone.domain_model != null:
+			cell = grid_manager.world_to_grid(drone.domain_model.estimated_position(drone.drone_id, drone.global_position))
 		if action_mode == "adjacent26":
 			predicted_points = [cell + _adjacent_offset(index)]
 		elif action_mode == "bounded_routes":
@@ -755,6 +970,7 @@ func _bounded_route(cell: Vector3i, index: int, length: int) -> Array[Vector3i]:
 	return route
 
 func _reject_move(reason: String = "") -> void:
+	ack_timed_command("denied")
 	_invalid_move_penalized = true
 	_rejected_moves += 1
 	if reason == "static":
@@ -843,12 +1059,15 @@ func _plan_and_execute_mpc_trajectory(
 
 	var previous_coord: Vector3i = _get_current_grid_pos()
 	var previous_world: Vector3 = drone.global_position
+	if adjacent_safety == "estimated" and drone.domain_model != null:
+		previous_world = drone.domain_model.estimated_position(drone.drone_id, previous_world)
+		previous_coord = grid_manager.world_to_grid(previous_world)
 
 	var validated_points: Array[Vector3i] = []
 	var requested_movement := false
 	var rejection := ""
 	var obstacles := _get_obstacles()
-	var teammates := [] if adjacent_safety == "enforce" and action_mode == "adjacent26" else _get_teammates()
+	var teammates := [] if adjacent_safety in ["enforce", "estimated"] and action_mode == "adjacent26" else _get_teammates()
 
 	var rolling := action_mode == "trajectory"
 	var check_count := mpc_execution_steps if rolling else predicted_points.size()
@@ -859,7 +1078,8 @@ func _plan_and_execute_mpc_trajectory(
 			continue
 		requested_movement = true
 
-		if grid_manager.trace_direct_cells(previous_coord, candidate, penalize_nfz_entry_in_simulation).is_empty():
+		var static_safe := grid_manager.policy_trace_safe(previous_coord, candidate, penalize_nfz_entry_in_simulation, drone.drone_id) if adjacent_safety == "estimated" else not grid_manager.trace_direct_cells(previous_coord, candidate, penalize_nfz_entry_in_simulation).is_empty()
+		if not static_safe:
 			rejection = "static"
 			if rolling or adaptive_horizon_enabled:
 				break
@@ -871,11 +1091,7 @@ func _plan_and_execute_mpc_trajectory(
 			candidate
 		)
 
-		var clearance := _evaluate_dynamic_clearance(
-			previous_world,
-			candidate_world,
-			i, obstacles, teammates
-		)
+		var clearance := Vector2(INF, 1.0) if adjacent_safety == "estimated" else _evaluate_dynamic_clearance(previous_world, candidate_world, i, obstacles, teammates)
 
 		last_minimum_clearance = minf(last_minimum_clearance, clearance.x)
 		if clearance.y < 0.0:
@@ -902,6 +1118,8 @@ func _plan_and_execute_mpc_trajectory(
 
 	if not requested_movement:
 		_hold_actions += 1
+		ack_timed_command("started")
+		ack_timed_command("completed")
 		return
 	if reject_unsafe_first_execution_batch and validated_points.size() < mpc_execution_steps:
 		_reject_move(rejection)
@@ -941,6 +1159,7 @@ func _dispatch_next_mpc_waypoint() -> void:
 		return
 
 	if pending_waypoint_index >= pending_waypoints.size():
+		ack_timed_command("completed")
 		if action_mode == "trajectory" and not published_plan.is_empty():
 			if published_plan[0] == _get_current_grid_pos():
 				plan_cursor = 1
@@ -954,6 +1173,7 @@ func _dispatch_next_mpc_waypoint() -> void:
 
 	var target: Vector3i = pending_waypoints[pending_waypoint_index]
 	if not navigator.start_direct_segment(target, penalize_nfz_entry_in_simulation):
+		ack_timed_command("denied")
 		_clear_plan()
 		_reject_move("static")
 		pending_waypoints.clear()
@@ -962,6 +1182,7 @@ func _dispatch_next_mpc_waypoint() -> void:
 		return
 
 	if pending_waypoint_index == 0:
+		ack_timed_command("started")
 		actions_taken += 1
 		_started_moves += 1
 	pending_waypoint_index += 1
@@ -972,9 +1193,7 @@ func _dispatch_next_mpc_waypoint() -> void:
 # ============================================================
 
 func required_clearance(step_index: int) -> float:
-	var fraction := float(step_index + 1) / maxi(mpc_prediction_horizon, 1)
-	return minf(mpc_base_clearance + fraction * 0.15, mpc_max_clearance)
-
+	return drone_safety.required_clearance(self, step_index)
 
 var _clearance_frame := -1
 var _clearance_states: Dictionary = {}
@@ -985,58 +1204,11 @@ func _evaluate_dynamic_clearance(
 	drone_end: Vector3,
 	trajectory_index: int,
 	obstacles: Array,
-	teammates: Array
+	teammates: Array,
+	duration_override: float = -1.0,
+	clearance_override: float = -1.0
 ) -> Vector2:
-	# X is the closest absolute distance for diagnostics. Y is the smallest
-	# signed margin relative to each hazard's own threshold, used by both
-	# observations and the planner.
-	var minimum := Vector2(INF, 1.0)
-	var segment_seconds := mpc_prediction_seconds / maxi(mpc_prediction_horizon, 1)
-	var segment_start_time := trajectory_index * segment_seconds
-	if action_mode == "trajectory":
-		var tick := Engine.time_scale / Engine.physics_ticks_per_second
-		var seconds := float(grid_manager.cell_size) / maxf(navigator.flight_speed, 0.001)
-		var travel_ticks := maxf(1.0, ceilf(seconds / tick))
-		segment_seconds = travel_ticks * tick
-		# After arrival the next committed edge waits for a decision tick.
-		var stride := ceilf(travel_ticks / _decision_ticks) * _decision_ticks
-		segment_start_time = trajectory_index * stride * tick
-
-	var base := required_clearance(trajectory_index)
-	var samples := maxi(1, mpc_dynamic_prediction_samples)
-	var frame := Engine.get_physics_frames()
-	if frame != _clearance_frame or not _clearance_cache_enabled:
-		_clearance_frame = frame
-		_clearance_states.clear()
-	var own_velocity := _get_drone_velocity()
-	for body: Node3D in obstacles + teammates:
-		var id := body.get_instance_id()
-		if not _clearance_states.has(id):
-			_clearance_states[id] = [body.global_position, _extract_velocity(body)]
-		var state: Array = _clearance_states[id]
-		var body_position: Vector3 = state[0]
-		var velocity: Vector3 = state[1]
-		var required := base
-		if teammates.has(body):
-			var towards := drone.global_position.direction_to(body_position)
-			var closing_speed := towards.dot(own_velocity - velocity)
-			required = minf(base + clampf(closing_speed * 0.03, 0.0, 0.15), mpc_max_clearance)
-		var closest := INF
-		for sample in range(1, samples + 1):
-			var fraction := float(sample) / samples
-			var time := segment_start_time + segment_seconds * fraction
-			var separation := drone_start.lerp(drone_end, fraction) - (body_position + velocity * time)
-			closest = minf(closest, separation.length())
-		minimum.x = minf(minimum.x, closest)
-		var margin := (closest - required) / maxf(required, 0.001)
-		# Allow an already close drone to move away from a stationary hazard.
-		if drone_start.distance_to(body_position) < required and velocity.is_zero_approx():
-			var away := drone_end - drone_start
-			if away.dot(drone_start - body_position) > 0.0:
-				margin = maxf(margin, 0.0)
-		minimum.y = minf(minimum.y, margin)
-	return minimum
-
+	return drone_safety._evaluate_dynamic_clearance(self, drone_start, drone_end, trajectory_index, obstacles, teammates, duration_override, clearance_override)
 
 # ============================================================
 # OBSERVATIONS
@@ -1053,487 +1225,43 @@ func _direction_sample(cell: Vector3i, direction: int) -> Vector3i:
 		return cell + DIRECTIONS[direction] * LOCAL_STEP_CELLS
 	return grid_manager.get_adjacent_octree_center(cell, direction)
 
+func _policy_cell_free(cell: Vector3i) -> bool:
+	return grid_manager.policy_cell_free(cell, false, drone.drone_id) if adjacent_safety == "estimated" else grid_manager.is_cell_strictly_free(cell)
+
+func _policy_adjacent_safe(from_cell: Vector3i, to_cell: Vector3i) -> bool:
+	if adjacent_safety == "estimated":
+		return grid_manager.policy_trace_safe(from_cell, to_cell, penalize_nfz_entry_in_simulation, drone.drone_id)
+	return not grid_manager.trace_direct_cells(from_cell, to_cell, penalize_nfz_entry_in_simulation).is_empty()
+
+# The delivered map contains voxel returns, without true object identities or
+# velocities. Moving-obstacle tracking requires a separate estimator.
+func _estimated_obstacles() -> Array:
+	var detected := []
+	var model = drone.domain_model
+	if model != null:
+		var occupied: Dictionary = model.local_occupied.get(drone.drone_id, {}) if model.onboard_arbitration else model.estimated_occupied
+		for cell: Vector3i in occupied:
+			detected.append({"pos": grid_manager.grid_to_world(cell), "vel": Vector3.ZERO})
+	return detected
+
+func _estimated_directional_clearance(start: Vector3, end: Vector3, obstacles: Array, peers: Dictionary) -> float:
+	var required := maxf(safety_drone_radius, maxf(required_clearance(0), 0.001))
+	var margin := 1.0
+	var states: Array = []
+	states.append_array(obstacles)
+	states.append_array(peers.values())
+	for state: Dictionary in states:
+		# Compare the entire relative-motion segment, including a stationary
+		# command. Only delivered positions and velocities enter this check.
+		var duration := mpc_prediction_seconds / maxi(1, mpc_prediction_horizon)
+		var relative_start := start - Vector3(state.pos)
+		var relative_end := end - (Vector3(state.pos) + Vector3(state.vel) * duration)
+		var closest := Geometry3D.get_closest_point_to_segment(Vector3.ZERO, relative_start, relative_end)
+		margin = minf(margin, (closest.length() - required) / required)
+	return margin
+
 func get_obs() -> Dictionary:
-	var expected_size: int = get_expected_observation_size()
-
-	if (
-		not is_instance_valid(drone)
-		or not is_instance_valid(grid_manager)
-	):
-		var empty_obs: Array[float] = []
-		empty_obs.resize(expected_size)
-		empty_obs.fill(0.0)
-
-		return {
-			"obs": empty_obs,
-			"_metrics": _terminal_snapshot
-		}
-
-	var pos: Vector3 = drone.global_position
-	# Reuse hazard snapshots across the directional queries in this observation.
-	_clearance_states.clear()
-	_clearance_cache_enabled = true
-	var vel: Vector3 = _get_drone_velocity()
-
-	var grid_limits := Vector3(grid_manager.grid_size) * grid_manager.cell_size
-
-	var norm_pos := Vector3(
-		pos.x / maxf(grid_limits.x, 0.001),
-		pos.y / maxf(grid_limits.y, 0.001),
-		pos.z / maxf(grid_limits.z, 0.001)
-	)
-
-	var norm_vel: Vector3 = vel / maxf(max_velocity_reference, 0.001)
-
-	var coverage: float = (
-		grid_manager.get_coverage_percentage() / 100.0
-	)
-	if grid_manager.is_patrol():
-		coverage = grid_manager.patrol_heat.heat_percent / 100.0
-
-	var battery_ratio: float = _get_battery_ratio()
-
-	var obs: Array[float] = [
-		_noisy(norm_pos.x, position_noise_std, 0.0, 1.0),
-		_noisy(norm_pos.y, position_noise_std, 0.0, 1.0),
-		_noisy(norm_pos.z, position_noise_std, 0.0, 1.0),
-
-		_noisy(norm_vel.x, velocity_noise_std, -1.0, 1.0),
-		_noisy(norm_vel.y, velocity_noise_std, -1.0, 1.0),
-		_noisy(norm_vel.z, velocity_noise_std, -1.0, 1.0),
-
-		coverage,
-		_noisy(battery_ratio, battery_noise_std, 0.0, 1.0)
-	]
-
-	# --------------------------------------------------------
-	# 1. FRONTIERS
-	# --------------------------------------------------------
-
-	var centroids: Array[Vector3] = grid_manager.get_frontier_centroids(
-		max_tracked_frontiers, pos
-	)
-
-	if grid_manager.coordinated_frontiers and not grid_manager.is_patrol() and not grid_manager.is_route_mission():
-		var assigned: Vector3 = grid_manager.assigned_frontier(drone.drone_id)
-		if assigned.is_finite():
-			centroids.erase(assigned)
-			centroids.push_front(assigned)
-			if centroids.size() > max_tracked_frontiers:
-				centroids.pop_back()
-	cached_centroids = centroids
-
-	for i in range(max_tracked_frontiers):
-		if i < centroids.size():
-			var rel: Vector3 = (
-				centroids[i] - pos
-			) / maxf(max_distance_reference, 0.001)
-
-			obs.append_array([
-				_noisy(rel.x, range_noise_std, -1.0, 1.0),
-				_noisy(rel.y, range_noise_std, -1.0, 1.0),
-				_noisy(rel.z, range_noise_std, -1.0, 1.0)
-			])
-		else:
-			obs.append_array([1.0, 1.0, 1.0])
-
-	# --------------------------------------------------------
-	# 2. NFZs
-	# --------------------------------------------------------
-
-	var nfz_mappings: Array = []
-
-	for zone in _get_nfz_nodes():
-		var relative: Vector3 = _get_relative_vector_to_nfz_aabb(
-			pos,
-			zone
-		)
-
-		nfz_mappings.append({
-			"distance": relative.length(),
-			"relative": relative
-		})
-
-	nfz_mappings.sort_custom(
-		func(a: Dictionary, b: Dictionary) -> bool:
-			return float(a["distance"]) < float(b["distance"])
-	)
-
-	for i in range(max_tracked_nfz):
-		if i < nfz_mappings.size():
-			var rel: Vector3 = (
-				nfz_mappings[i]["relative"]
-				/ maxf(max_distance_reference, 0.001)
-			)
-
-			obs.append_array([
-				_noisy(rel.x, range_noise_std, -1.0, 1.0),
-				_noisy(rel.y, range_noise_std, -1.0, 1.0),
-				_noisy(rel.z, range_noise_std, -1.0, 1.0)
-			])
-		else:
-			obs.append_array([1.0, 1.0, 1.0])
-
-	# --------------------------------------------------------
-	# 3. DYNAMIC OBSTACLES
-	# --------------------------------------------------------
-
-	var obstacles: Array = _get_obstacles()
-
-	obstacles.sort_custom(
-		func(a: Node3D, b: Node3D) -> bool:
-			return (
-				pos.distance_squared_to(a.global_position)
-				< pos.distance_squared_to(b.global_position)
-			)
-	)
-
-	var nearest_obstacle_dist: float = INF
-	var nearest_closing_speed: float = 0.0
-
-	var tracked_obstacle_distances: Array[float] = []
-
-	for i in range(max_tracked_obstacles):
-		if i < obstacles.size():
-			var obstacle: Node3D = obstacles[i]
-
-			var delta_pos: Vector3 = obstacle.global_position - pos
-			var distance: float = delta_pos.length()
-
-			var obstacle_velocity: Vector3 = _extract_velocity(obstacle)
-			var relative_velocity: Vector3 = obstacle_velocity - vel
-
-			var closing_speed: float = 0.0
-
-			if distance > 0.001:
-				closing_speed = -(
-					delta_pos.dot(relative_velocity) / distance
-				)
-
-			var cpa_distance: float = _calculate_cpa_distance(
-				delta_pos,
-				relative_velocity,
-				prediction_horizon_seconds
-			)
-
-			if i == 0:
-				nearest_obstacle_dist = distance
-				nearest_closing_speed = closing_speed
-
-			tracked_obstacle_distances.append(distance)
-
-			var relative_pos: Vector3 = (
-				delta_pos / maxf(max_distance_reference, 0.001)
-			)
-
-			var relative_vel: Vector3 = (
-				relative_velocity / maxf(max_velocity_reference, 0.001)
-			)
-
-			obs.append_array([
-				_noisy(relative_pos.x, range_noise_std, -1.0, 1.0),
-				_noisy(relative_pos.y, range_noise_std, -1.0, 1.0),
-				_noisy(relative_pos.z, range_noise_std, -1.0, 1.0),
-
-				_noisy(relative_vel.x, velocity_noise_std, -1.0, 1.0),
-				_noisy(relative_vel.y, velocity_noise_std, -1.0, 1.0),
-				_noisy(relative_vel.z, velocity_noise_std, -1.0, 1.0),
-
-				_noisy(
-					closing_speed / maxf(max_velocity_reference * 2.0, 0.001),
-					velocity_noise_std,
-					-1.0,
-					1.0
-				),
-
-				_noisy(
-					cpa_distance / maxf(max_distance_reference, 0.001),
-					range_noise_std,
-					0.0,
-					1.0
-				)
-			])
-
-		else:
-			tracked_obstacle_distances.append(INF)
-
-			obs.append_array([
-				1.0, 1.0, 1.0,
-				0.0, 0.0, 0.0,
-				0.0, 1.0
-			])
-
-	_current_obstacle_distances = tracked_obstacle_distances
-
-	# --------------------------------------------------------
-	# 4. TEAMMATES: CURRENT STATE
-	# --------------------------------------------------------
-
-	var teammates: Array = _get_teammates()
-
-	teammates.sort_custom(
-		func(a: Node3D, b: Node3D) -> bool:
-			if graph_observations and pos.distance_squared_to(a.global_position) == pos.distance_squared_to(b.global_position):
-				return a.drone_id < b.drone_id
-			return (
-				pos.distance_squared_to(a.global_position)
-				< pos.distance_squared_to(b.global_position)
-			)
-	)
-
-	for i in range(max_tracked_teammates):
-		if i < teammates.size():
-			var teammate: Node3D = teammates[i]
-
-			var delta_pos: Vector3 = teammate.global_position - pos
-			var distance: float = delta_pos.length()
-
-			var teammate_velocity: Vector3 = _get_node_velocity(teammate)
-			var relative_velocity: Vector3 = teammate_velocity - vel
-
-			var closing_speed: float = 0.0
-
-			if distance > 0.001:
-				closing_speed = -(
-					delta_pos.dot(relative_velocity) / distance
-				)
-
-			var cpa_distance: float = _calculate_cpa_distance(
-				delta_pos,
-				relative_velocity,
-				prediction_horizon_seconds
-			)
-
-			var relative_pos: Vector3 = (
-				delta_pos / maxf(max_distance_reference, 0.001)
-			)
-
-			var norm_relative_vel: Vector3 = (
-				relative_velocity / maxf(max_velocity_reference, 0.001)
-			)
-
-			obs.append_array([
-				_noisy(relative_pos.x, range_noise_std, -1.0, 1.0),
-				_noisy(relative_pos.y, range_noise_std, -1.0, 1.0),
-				_noisy(relative_pos.z, range_noise_std, -1.0, 1.0),
-
-				_noisy(norm_relative_vel.x, velocity_noise_std, -1.0, 1.0),
-				_noisy(norm_relative_vel.y, velocity_noise_std, -1.0, 1.0),
-				_noisy(norm_relative_vel.z, velocity_noise_std, -1.0, 1.0),
-
-				_noisy(
-					closing_speed / maxf(max_velocity_reference * 2.0, 0.001),
-					velocity_noise_std,
-					-1.0,
-					1.0
-				),
-
-				_noisy(
-					cpa_distance / maxf(max_distance_reference, 0.001),
-					range_noise_std,
-					0.0,
-					1.0
-				)
-			])
-
-		else:
-			obs.append_array([
-				1.0, 1.0, 1.0,
-				0.0, 0.0, 0.0,
-				0.0, 1.0
-			])
-
-	# --------------------------------------------------------
-	# 5. STATIC GRID CLEARANCE
-	# --------------------------------------------------------
-
-	var current_grid: Vector3i = _get_current_grid_pos()
-
-	for dir_idx in range(DIRECTIONS.size()):
-		var target := _direction_sample(current_grid, dir_idx)
-
-		var is_hazard := false
-
-		if not grid_manager.is_within_bounds(target):
-			is_hazard = true
-		elif not grid_manager.is_cell_strictly_free(target):
-			is_hazard = true
-		elif grid_manager.trace_direct_cells(current_grid, target).is_empty():
-			is_hazard = true
-
-		obs.append(-1.0 if is_hazard else 1.0)
-
-	# --------------------------------------------------------
-	# 6. DYNAMIC CLEARANCE PER DIRECTION
-	# --------------------------------------------------------
-
-	for dir_idx in range(DIRECTIONS.size()):
-		var target := _direction_sample(current_grid, dir_idx)
-
-		if target == current_grid:
-			obs.append(1.0)
-			continue
-		if not grid_manager.is_within_bounds(target):
-			obs.append(-1.0)
-			continue
-
-		var target_world: Vector3 = grid_manager.grid_to_world(target)
-		var clearance := _evaluate_dynamic_clearance(pos, target_world, 0, obstacles, teammates)
-		obs.append(clearance.y)
-
-	# --------------------------------------------------------
-	# 7. LOCAL MISSION STATE
-	# --------------------------------------------------------
-
-	for dir_idx in range(DIRECTIONS.size()):
-		var target := _direction_sample(current_grid, dir_idx)
-
-		if not grid_manager.is_cell_strictly_free(target):
-			obs.append(-1.0)
-		elif grid_manager.is_patrol():
-			obs.append(1.0 - 2.0 * grid_manager.get_live_patrol_heat(target))
-		elif grid_manager.is_route_mission():
-			obs.append(0.0)
-		else:
-			obs.append(-1.0 if grid_manager.visited_cells.has(target) else 1.0)
-
-	# --------------------------------------------------------
-	# 8. PREDICTED TEAMMATE TRAJECTORIES
-	# --------------------------------------------------------
-
-	if action_mode == "trajectory":
-		for i in range(max_tracked_teammates):
-			var peer = teammates[i].get_node_or_null("AIController3D") if i < teammates.size() else null
-			for step in range(mpc_prediction_horizon):
-				if peer != null and step < peer.published_plan.size():
-					var relative: Vector3 = (grid_manager.grid_to_world(peer.published_plan[step]) - pos) / maxf(max_distance_reference, 0.001)
-					relative = relative.clamp(-Vector3.ONE, Vector3.ONE)
-					var status := 1.0 if step < peer.plan_cursor + peer.committed_count else -1.0
-					if step < peer.plan_cursor:
-						status = 0.5 # Already reached since the last publication.
-					obs.append_array([relative.x, relative.y, relative.z, status])
-				else:
-					obs.append_array([0.0, 0.0, 0.0, 0.0])
-	else:
-		for i in range(max_tracked_teammates):
-			if i < teammates.size():
-				var teammate: Node3D = teammates[i]
-
-				var team_pos: Vector3 = teammate.global_position
-				var team_vel: Vector3 = _get_node_velocity(teammate)
-
-				for step in range(mpc_prediction_horizon):
-					var t: float = (
-						float(step + 1)
-						/ float(maxi(mpc_prediction_horizon, 1))
-					) * mpc_prediction_seconds
-
-					var predicted_pos: Vector3 = team_pos + team_vel * t
-
-					var relative: Vector3 = (
-						predicted_pos - pos
-					) / maxf(max_distance_reference, 0.001)
-
-					obs.append(
-						_noisy(relative.x, range_noise_std, -1.0, 1.0)
-					)
-					obs.append(
-						_noisy(relative.y, range_noise_std, -1.0, 1.0)
-					)
-					obs.append(
-						_noisy(relative.z, range_noise_std, -1.0, 1.0)
-					)
-
-			else:
-				for step in range(mpc_prediction_horizon):
-					obs.append_array([1.0, 1.0, 1.0])
-
-	# --------------------------------------------------------
-	# UPDATE REWARD-SHAPING STATE
-	# --------------------------------------------------------
-
-	_current_nearest_obstacle_dist = (
-		nearest_obstacle_dist
-		if nearest_obstacle_dist != INF
-		else max_distance_reference
-	)
-
-	_current_nearest_closing_speed = nearest_closing_speed
-
-	var busy := _navigator_has_target() or executing_mpc_batch
-	var target_offset := Vector3.ZERO
-	var heading := -drone.global_basis.z.normalized()
-	if is_instance_valid(navigator):
-		heading = navigator.sensor_heading
-		if _navigator_has_target():
-			target_offset = (navigator.current_target_pos - pos) / (LOCAL_STEP_CELLS * grid_manager.cell_size)
-			target_offset = target_offset.clamp(-Vector3.ONE, Vector3.ONE)
-	obs.append_array([1.0 if busy else 0.0, target_offset.x, target_offset.y, target_offset.z, heading.x, heading.y, heading.z])
-	if grid_manager.is_route_mission():
-		var mission = grid_manager.route_mission
-		var values: Array = mission.observations[drone.drone_id] if mission else [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-		for i in range(12):
-			var scale := max_distance_reference if i < 3 or i >= 9 else (max_velocity_reference if i < 6 else (12.0 if i == 7 else 1.0))
-			obs.append(clampf(float(values[i]) / maxf(scale, 0.001), -1.0, 1.0))
-	if action_mode == "trajectory":
-		# The next free choice starts at the end of the retained commitment.
-		var tip := published_plan[plan_cursor + committed_count - 1] if committed_count else current_grid
-		for i in range(6):
-			var neighbor := tip + DIRECTIONS[i]
-			var free := grid_manager.is_cell_strictly_free(neighbor)
-			var interest := 0.0
-			if free:
-				interest = 1.0 - grid_manager.get_live_patrol_heat(neighbor) if grid_manager.is_patrol() else float(not grid_manager.visited_cells.has(neighbor))
-			if grid_manager.is_route_mission():
-				interest = 0.0
-			obs.append_array([1.0 if free else -1.0, interest])
-		if graph_observations:
-			for i in range(max_tracked_teammates):
-				obs.append(1.0 if i < teammates.size() else 0.0)
-		# Crossing the voxel face does not complete the first edge. Keep its
-		# original anchor for both boundary distances and direction tokens.
-		var cursor := _plan_origin if busy and not published_plan.is_empty() else current_grid
-		for axis in range(3):
-			obs.append(float(mini(grid_manager.grid_size[axis] - 1 - cursor[axis], mpc_prediction_horizon)) / mpc_prediction_horizon)
-			obs.append(float(mini(cursor[axis], mpc_prediction_horizon)) / mpc_prediction_horizon)
-		for i in range(mpc_prediction_horizon):
-			if plan_cursor + i < published_plan.size():
-				var direction := published_plan[plan_cursor + i] - cursor
-				obs.append_array([direction.x, direction.y, direction.z, 1.0 if i < committed_count else -1.0])
-				cursor = published_plan[plan_cursor + i]
-			else:
-				obs.append_array([0.0, 0.0, 0.0, 0.0])
-
-	if action_mode == "bounded_routes":
-		for index in range(_categorical_action_count()):
-			var offset := Vector3(_direction_sample(current_grid, index) - current_grid) / ROUTE_STRIDE
-			obs.append_array([offset.x, offset.y, offset.z])
-	if action_mode == "adjacent26":
-		for index in range(27):
-			var destination := current_grid + _adjacent_offset(index)
-			var available := index == 6 or not grid_manager.trace_direct_cells(current_grid, destination, penalize_nfz_entry_in_simulation).is_empty()
-			obs.append(1.0 if available else 0.0)
-
-	# Keep the observation shape stable.
-	if obs.size() != expected_size:
-		push_error(
-			"Observation size mismatch: got %d, expected %d."
-			% [obs.size(), expected_size]
-		)
-
-		if obs.size() > expected_size:
-			obs.resize(expected_size)
-		else:
-			while obs.size() < expected_size:
-				obs.append(0.0)
-
-	_clearance_cache_enabled = false
-	_clearance_states.clear()
-	return {
-		"obs": obs,
-		"_metrics": _terminal_snapshot
-	}
-
+	return drone_observations.get_obs(self)
 
 # ============================================================
 # DYNAMIC PREDICTION HELPERS
@@ -1542,6 +1270,10 @@ func get_obs() -> Dictionary:
 func _extract_velocity(node: Node3D) -> Vector3:
 	if not is_instance_valid(node):
 		return Vector3.ZERO
+
+	# A body's published velocity is current when the body updates before its tag.
+	if _has_property(node, "velocity"):
+		return _get_node_velocity(node)
 
 	var tag: Node = node.get_node_or_null("ObstacleTag")
 
@@ -1607,263 +1339,23 @@ func _calculate_cpa_distance(
 # ============================================================
 
 func get_reward() -> float:
-	var cost := _plan_cost
-	_plan_cost = 0.0
-	if is_instance_valid(grid_manager) and grid_manager.mission == "coverage":
-		_coverage_elapsed_steps += 1
-		cost += coverage_time_coefficient * _coverage_elapsed_steps
-	return _mission_reward() - cost
+	return drone_rewards.get_reward(self)
+
+## Truth-based risk signal for any obstacle, including while holding.
+func _obstacle_risk_cost() -> float:
+	return drone_rewards._obstacle_risk_cost(self)
 
 static func coverage_speed_reward(max_bonus: float, elapsed: int, limit: int) -> float:
-	var remaining := clampf(1.0 - float(elapsed) / maxi(1, limit), 0.0, 1.0)
-	return max_bonus * remaining * remaining
-
+	return drone_rewards.coverage_speed_reward(max_bonus, elapsed, limit)
 
 func _mission_reward() -> float:
-	if not is_instance_valid(grid_manager):
-		return 0.0
-
-	if grid_manager.is_patrol():
-		return _get_patrol_reward()
-	if grid_manager.is_route_mission():
-		var route_reward := 0.0
-		var mission = grid_manager.route_mission
-		if mission:
-			route_reward = mission.take_credit(drone.drone_id)
-		if _invalid_move_penalized:
-			_invalid_move_penalized = false
-			route_reward -= patrol_invalid_move_penalty
-		return route_reward - _get_failure_penalty()
-
-	# Consume team discoveries on the tick of the scan. Macro PPO discounts
-	# these ticks itself, including time spent in flight or on a rejected move.
-	var current_voxels := grid_manager.visited_cells.size()
-	var discoveries := maxi(0, current_voxels - previous_discovered_voxels)
-	previous_discovered_voxels = current_voxels
-	var credited: float = float(discoveries)
-	if grid_manager.individual_discovery_fraction > 0.0:
-		var fraction: float = grid_manager.individual_discovery_fraction
-		var individual: float = grid_manager.take_discovery_credit(drone.drone_id)
-		var count: int = get_tree().get_nodes_in_group("drones").size()
-		credited = (1.0 - fraction) * discoveries + fraction * individual * count
-	var scan_reward := credited * voxel_reward_weight
-	if coverage_reward_total >= 0.0:
-		scan_reward = coverage_reward_total * credited / maxi(1, grid_manager.total_traversable_cells)
-	var rejected := _invalid_move_penalized
-	_invalid_move_penalized = false
-	if rejected:
-		scan_reward -= invalid_move_penalty
-	var failure_penalty := _get_failure_penalty()
-	if failure_penalty > 0.0:
-		return scan_reward - failure_penalty
-
-	# All drones receive the completion bonus, including those still in transit.
-	var coverage: float = grid_manager.get_coverage_percentage()
-	if coverage >= coverage_threshold and (
-		not is_instance_valid(swarm_controller)
-		or not swarm_controller.swarm_failed
-		or swarm_controller.last_failure_reason == "Coverage Success [SUCCESS]"
-	):
-		if is_instance_valid(swarm_controller):
-			swarm_controller.trigger_swarm_failure("Coverage Success [SUCCESS]", actions_taken)
-		done = true
-		needs_reset = true
-		var limit := maxi(1, max_episode_steps)
-		var scene := get_tree().current_scene
-		if scene and scene.has_node("Sync"):
-			var sync = scene.get_node("Sync")
-			if sync.max_episode_timesteps > 0:
-				limit = sync.max_episode_timesteps
-		return scan_reward + completion_bonus + coverage_speed_reward(coverage_speed_bonus, _coverage_elapsed_steps, limit)
-
-	# Apply movement shaping once, when this action finishes.
-	if rejected or _navigator_has_target() or executing_mpc_batch or not is_instance_valid(drone):
-		return scan_reward
-
-	var pos: Vector3 = drone.global_position
-	var vel: Vector3 = _get_drone_velocity()
-	var current_cell: Vector3i = _get_current_grid_pos()
-
-	# 1. Revisit penalty.
-	var revisit_total: float = 0.0
-
-	if recent_positions.has(current_cell):
-		revisit_total = (
-			revisit_penalty
-			* float(recent_positions.count(current_cell))
-		)
-
-	recent_positions.append(current_cell)
-
-	if recent_positions.size() > MAX_RECENT_POSITIONS:
-		recent_positions.pop_front()
-
-	reward = scan_reward - revisit_total
-
-	if _waypoint_aborted_due_to_hazard:
-		_waypoint_aborted_due_to_hazard = false
-		reward -= dangerous_action_penalty
-
-	# 3. Frontier shaping.
-	if _frontier_target.is_finite():
-		var progress: float = clampf(
-			_decision_origin.distance_to(_frontier_target) - pos.distance_to(_frontier_target),
-			-1.0,
-			1.0
-		)
-
-		reward += progress * frontier_shaping_weight
-
-	# 4. Dynamic obstacle proximity.
-	var proximity_penalty: float = 0.0
-
-	for distance in _current_obstacle_distances:
-		if distance < obstacle_danger_radius:
-			var closeness: float = clampf(
-				1.0 - distance / maxf(obstacle_danger_radius, 0.001),
-				0.0,
-				1.0
-			)
-
-			proximity_penalty += closeness * closeness
-
-	reward -= proximity_penalty * obstacle_proximity_weight
-
-	# Closing-speed penalty.
-	if (
-		_current_nearest_obstacle_dist < obstacle_danger_radius
-		and _current_nearest_closing_speed > 0.0
-	):
-		var danger: float = 1.0 - (
-			_current_nearest_obstacle_dist
-			/ maxf(obstacle_danger_radius, 0.001)
-		)
-
-		var closing: float = clampf(
-			_current_nearest_closing_speed
-			/ maxf(max_velocity_reference, 0.001),
-			0.0,
-			1.5
-		)
-
-		reward -= (
-			danger
-			* closing
-			* obstacle_closing_penalty_weight
-		)
-
-	# Obstacle-distance shaping.
-	if _prev_nearest_obstacle_dist >= 0.0:
-		var obstacle_progress: float = clampf(
-			_current_nearest_obstacle_dist
-			- _prev_nearest_obstacle_dist,
-			-1.0,
-			1.0
-		)
-
-		reward += obstacle_progress * obstacle_shaping_weight
-
-	_prev_nearest_obstacle_dist = _current_nearest_obstacle_dist
-
-	# 5. Transit near misses.
-	if _transit_min_obstacle_dist < critical_obstacle_radius:
-		var severity: float = clampf(
-			1.0 - (
-				_transit_min_obstacle_dist
-				/ maxf(critical_obstacle_radius, 0.001)
-			),
-			0.0,
-			1.0
-		)
-
-		reward -= (
-			severity * severity * transit_near_miss_weight
-		)
-
-	_transit_min_obstacle_dist = INF
-
-	# 6. Teammate proximity, closing speed and dispersion.
-	var team_proximity_penalty: float = 0.0
-
-	for teammate in _get_teammates():
-		var distance: float = pos.distance_to(teammate.global_position)
-
-		if distance < teammate_danger_radius:
-			var closeness: float = clampf(
-				1.0 - distance / maxf(teammate_danger_radius, 0.001),
-				0.0,
-				1.0
-			)
-
-			team_proximity_penalty += closeness * closeness
-
-			var relative_velocity: Vector3 = (
-				_get_node_velocity(teammate) - vel
-			)
-
-			var to_team: Vector3 = teammate.global_position - pos
-
-			var closing_speed: float = -(
-				to_team.dot(relative_velocity)
-				/ maxf(distance, 0.001)
-			)
-
-			if closing_speed > 0.0:
-				var closing_factor: float = clampf(
-					closing_speed
-					/ maxf(max_velocity_reference, 0.001),
-					0.0,
-					1.5
-				)
-
-				reward -= (
-					closeness
-					* closing_factor
-					* teammate_closing_penalty_weight
-				)
-
-		elif distance < teammate_danger_radius * 2.0:
-			reward += swarm_dispersion_bonus_weight * 0.1
-
-	reward -= team_proximity_penalty * teammate_proximity_weight
-
-	return reward
-
+	return drone_rewards._mission_reward(self)
 
 func _get_patrol_reward() -> float:
-	var heat = grid_manager.patrol_heat
-	var drone_heat_gain: float = heat.get_drone_heat_gain(drone.drone_id)
-	var heat_reward := patrol_heat_reward_weight * (float(heat.score_integral) - _previous_heat_integral)
-	var new_heat_reward := patrol_team_gain_reward_weight * (float(heat.team_heat_gain) - _previous_team_heat_gain)
-	new_heat_reward += patrol_drone_gain_reward_weight * (drone_heat_gain - _previous_drone_heat_gain)
-	new_heat_reward += patrol_revisit_reward_weight * (int(heat.revisit_events) - _previous_revisit_events)
-	heat_reward += new_heat_reward / maxi(1, grid_manager.total_traversable_cells)
-	_previous_heat_integral = heat.score_integral
-	_previous_team_heat_gain = heat.team_heat_gain
-	_previous_drone_heat_gain = drone_heat_gain
-	_previous_revisit_events = heat.revisit_events
-	if _invalid_move_penalized:
-		_invalid_move_penalized = false
-		heat_reward -= patrol_invalid_move_penalty
-	if _waypoint_aborted_due_to_hazard:
-		_waypoint_aborted_due_to_hazard = false
-		heat_reward -= dangerous_action_penalty
-
-	return heat_reward - _get_failure_penalty()
-
+	return drone_rewards._get_patrol_reward(self)
 
 func _get_failure_penalty() -> float:
-	# Episodes end for the swarm, while each drone pays for its own failure.
-	if violated:
-		return nfz_violation_penalty
-	if hit_obstacle:
-		return obstacle_collision_penalty
-	if hit_teammate:
-		return teammate_collision_penalty
-	if battery_depleted:
-		return battery_depletion_penalty
-	return 0.0
-
+	return drone_rewards._get_failure_penalty(self)
 
 # ============================================================
 # TERMINATION
@@ -1873,7 +1365,7 @@ func get_done() -> bool:
 	if needs_reset:
 		return true
 
-	if actions_taken >= max_episode_steps and not executing_mpc_batch and not _navigator_has_target():
+	if actions_taken >= max_episode_steps and not executing_mpc_batch and not _navigator_has_target() and not (is_instance_valid(swarm_controller) and swarm_controller.is_recovering()):
 		if is_instance_valid(swarm_controller):
 			swarm_controller.trigger_swarm_failure(
 				"Max Steps Reached (%d)" % max_episode_steps,
@@ -1900,6 +1392,9 @@ func get_done() -> bool:
 		needs_reset = true
 		return true
 
+	if is_instance_valid(swarm_controller) and swarm_controller.is_recovering():
+		return false
+
 	if is_instance_valid(grid_manager):
 		if grid_manager.is_route_mission():
 			var mission = grid_manager.route_mission
@@ -1920,87 +1415,13 @@ func get_done() -> bool:
 
 
 func _snapshot_terminal_stats() -> void:
-	var coverage: float = 0.0
+	return drone_episode_metrics._snapshot_terminal_stats(self)
 
-	if is_instance_valid(grid_manager):
-		coverage = grid_manager.get_coverage_percentage()
-
-	var reason: String = ""
-
-	if (
-		is_instance_valid(swarm_controller)
-		and _has_property(swarm_controller, "last_failure_reason")
-	):
-		reason = str(swarm_controller.get("last_failure_reason"))
-
-	var success: bool = is_instance_valid(grid_manager) and not grid_manager.is_patrol() and not grid_manager.is_route_mission() and coverage >= coverage_threshold and (reason.is_empty() or reason == "Coverage Success [SUCCESS]")
-
-	if is_instance_valid(grid_manager) and grid_manager.is_route_mission() and grid_manager.route_mission:
-		success = grid_manager.route_mission.succeeded and reason == "Mission Success [SUCCESS]"
-	var swarm_obs: bool = hit_obstacle or ("Obstacle" in reason)
-	var swarm_team: bool = hit_teammate or ("Teammate" in reason)
-	var swarm_battery: bool = battery_depleted or ("Battery" in reason)
-
-	_terminal_snapshot = [
-		float(coverage),
-		1.0 if success else 0.0,
-		1.0 if swarm_obs else 0.0,
-		1.0 if violated else 0.0,
-		1.0 if swarm_team else 0.0,
-		1.0 if swarm_battery else 0.0
-	]
-
+func _domain_evaluation_diagnostics() -> Dictionary:
+	return drone_episode_metrics._domain_evaluation_diagnostics(self)
 
 func get_terminal_info() -> Dictionary:
-	_snapshot_terminal_stats()
-	var route_metrics: Dictionary = {}
-	if grid_manager.is_route_mission() and grid_manager.route_mission:
-		route_metrics = grid_manager.route_mission.metrics(swarm_controller.drones.size())
-	return {
-		"drone_id": drone.drone_id,
-		"collision_event": swarm_controller.collision_event.duplicate(true) if is_instance_valid(swarm_controller) else {},
-		"drone_distance": navigator.episode_distance if is_instance_valid(navigator) else 0.0,
-		"contact_fraction": route_metrics.get("contact_fraction", 0.0),
-		"distance_error": route_metrics.get("distance_error", 0.0),
-		"longest_loss": route_metrics.get("longest_loss", 0.0),
-		"reacquisition_seconds": route_metrics.get("reacquisition_seconds", 0.0),
-		"formation_rms": route_metrics.get("formation_rms", 0.0),
-		"formation_worst": route_metrics.get("formation_worst", 0.0),
-		"formation_time": route_metrics.get("formation_time", 0.0),
-		"minimum_separation": route_metrics.get("minimum_separation") if grid_manager.is_route_mission() else (
-			swarm_controller.minimum_swept_separation if is_instance_valid(swarm_controller) and is_finite(swarm_controller.minimum_swept_separation) else null),
-		"layout_hash": swarm_controller.layout_hash,
-		"start_state_hash": swarm_controller.start_state_hash,
-		"termination_reason": swarm_controller.last_failure_reason if is_instance_valid(swarm_controller) else "",
-		"coverage_pct": _terminal_snapshot[0],
-		"is_success": _terminal_snapshot[1] > 0.0,
-		"hit_obstacle": _terminal_snapshot[2] > 0.0,
-		"hit_nfz": _terminal_snapshot[3] > 0.0,
-		"hit_teammate": _terminal_snapshot[4] > 0.0,
-		"battery_depleted": _terminal_snapshot[5] > 0.0,
-		"patrol_heat_pct": grid_manager.patrol_heat.heat_percent,
-		"patrol_heat_score": grid_manager.patrol_heat.total_heat,
-		"patrol_mean_heat_pct": 100.0 * grid_manager.patrol_heat.score_integral / maxf(grid_manager.patrol_heat.elapsed, 0.001),
-		"patrol_mean_cold_pct": grid_manager.patrol_heat.mean_cold_percent() if grid_manager.is_patrol() else 0.0,
-		"patrol_team_heat_gain": grid_manager.patrol_heat.team_heat_gain,
-		"patrol_drone_heat_gain": grid_manager.patrol_heat.get_drone_heat_gain(drone.drone_id),
-		"patrol_revisit_events": grid_manager.patrol_heat.revisit_events,
-		"patrol_revisited_pct": grid_manager.patrol_heat.revisited_percent(grid_manager.total_traversable_cells),
-		"busy_action_pct": 100.0 * _busy_policy_actions / maxi(1, _policy_decisions),
-		"policy_decisions": _policy_decisions,
-		"busy_actions": _busy_policy_actions,
-		"joint_denials": joint_denials,
-		"joint_denial_streak": joint_denial_streak,
-		"joint_max_denial_streak": joint_max_denial_streak,
-		"started_moves": _started_moves,
-		"hold_actions": _hold_actions,
-		"hold_action_pct": 100.0 * _hold_actions / maxi(1, _policy_decisions),
-		"started_move_pct": 100.0 * _started_moves / maxi(1, _policy_decisions),
-		"rejected_moves": _rejected_moves,
-		"static_rejections": _static_rejections,
-		"dynamic_rejections": _dynamic_rejections,
-		"safety_aborts": _safety_aborts,
-	}
+	return drone_episode_metrics.get_terminal_info(self)
 
 func get_run_settings() -> Dictionary:
 	var scene := get_tree().current_scene
@@ -2008,20 +1429,39 @@ func get_run_settings() -> Dictionary:
 	var schema := ("graph_trajectory_v1" if graph_observations else "rolling_trajectory_v1") if action_mode == "trajectory" else "navigation_v1"
 	if action_mode == "adjacent26":
 		schema = "adjacent26_v1"
-	schema += "_clearance_v3"
+	schema += "_clearance_v6_wind_v1"
+	var wildlife_enabled: bool = get_tree().current_scene.has_node("Obstacles") and get_tree().current_scene.get_node("Obstacles").moving_wildlife
+	if wildlife_enabled:
+		schema += "_moving_obstacles_v5"
+	if observation_ages:
+		schema += "_ages_v2" if action_mode == "adjacent26" else "_ages_v1"
 	if grid_manager.is_route_mission():
 		schema = grid_manager.mission + "_" + schema
 	return {
+		"moving_obstacles": wildlife_enabled,
+		"moving_encounters": str(obstacle_spawner.get("moving_encounters")) if is_instance_valid(obstacle_spawner) and _has_property(obstacle_spawner, "moving_encounters") else "off",
+		"obstacle_risk_weight": obstacle_risk_weight,
+		"domain_randomization": drone.domain_model != null and drone.domain_model.enabled,
+		"domain_randomization_version": "exploratory_v8" if drone.domain_model != null and drone.domain_model.enabled else "exploratory_v1",
+		"domain_map_family": drone.domain_model.map_family_override if drone.domain_model != null else "auto",
+		"domain_profile_file": drone.domain_model.empirical_profile_path if drone.domain_model != null else "",
+		"domain_profile_sha256": drone.domain_model.empirical_profile_hash if drone.domain_model != null else "",
+		"domain_severity": drone.domain_model.severity if drone.domain_model != null else 1.0,
+		"domain_clean_fraction": drone.domain_model.clean_fraction if drone.domain_model != null else 0.2,
+		"domain_sources": ",".join(drone.domain_model.sources) if drone.domain_model != null else "localization,sensing,communications,motion,wind,map,battery",
 		"observation_schema": schema,
 		"adjacent_safety": adjacent_safety,
 		"coordinated_frontiers": grid_manager.coordinated_frontiers,
 		"individual_discovery_fraction": grid_manager.individual_discovery_fraction,
-		"adjacent_geometry_version": "adjacent_joint_boxes_v2" if adjacent_safety == "enforce" else ("adjacent_joint_boxes_v1" if adjacent_safety == "shadow" else "legacy"),
+		"onboard_arbitration": drone.domain_model != null and drone.domain_model.onboard_arbitration,
+		"adjacent_geometry_version": "adjacent_onboard_boxes_v1" if drone.domain_model != null and drone.domain_model.onboard_arbitration else ("adjacent_estimated_boxes_v1" if adjacent_safety == "estimated" else ("adjacent_joint_boxes_v2" if adjacent_safety == "enforce" else ("adjacent_joint_boxes_v1" if adjacent_safety == "shadow" else "legacy"))),
 		"mission_parameters": grid_manager.route_mission.settings() if grid_manager.route_mission else {},
 		"mission_seed": grid_manager.mission_seed,
 		"observation_distance_scale": max_distance_reference,
+		"obstacle_velocity_scale": obstacle_velocity_reference,
 		"peer_capacity": max_tracked_teammates,
 		"graph_observations": graph_observations,
+		"observation_ages": observation_ages,
 		"peer_state_offset": 8 + max_tracked_frontiers * 3 + max_tracked_nfz * 3 + max_tracked_obstacles * 8,
 		"peer_plan_offset": 8 + max_tracked_frontiers * 3 + max_tracked_nfz * 3 + max_tracked_obstacles * 8 + max_tracked_teammates * 8 + 21,
 		"agent_count": scene.get_node("Swarm Controller").drones.size(),
@@ -2059,7 +1499,11 @@ func get_run_settings() -> Dictionary:
 		"coverage_time_coefficient": coverage_time_coefficient,
 		"coverage_speed_bonus": coverage_speed_bonus,
 		"battery_seconds": drone.max_battery,
+		"battery_reserve_abort_threshold": drone.battery_reserve_abort,
+		"battery_reserve_mode": drone.battery_reserve_mode,
 		"flight_speed": navigator.flight_speed,
+		"wind_mps": drone.domain_model.physical_wind_mps if drone.domain_model != null else -1.0,
+		"world_units_per_meter": navigator.world_units_per_meter,
 		"scenario": sync.args.get("scenario", "standard"),
 		"world_seed": sync.args.get("env_seed", "1").to_int(),
 		"max_episode_timesteps": sync.max_episode_timesteps,
@@ -2096,6 +1540,12 @@ func reset() -> void:
 
 	violated = false
 	hit_obstacle = false
+	hit_wildlife = false
+	hit_moving_obstacle = false
+	moving_obstacle_near_samples = 0
+	moving_obstacle_min_clearance = INF
+	wildlife_near_ticks = 0
+	wildlife_min_clearance = INF
 	hit_teammate = false
 	battery_depleted = false
 
@@ -2105,6 +1555,25 @@ func reset() -> void:
 	actions_taken = 0
 	_coverage_elapsed_steps = 0
 	joint_wait = false
+	cancel_pending_timed_command()
+	_active_timed_id = -1
+	_awaiting_ack_id = -1
+	_ack_deadline = -1
+	timed_ack_timeouts = 0
+	_timed_sequence = 0
+	timed_command_last_ack.clear()
+	timed_command_timeline.clear()
+	timed_command_received_ack.clear()
+	timed_ack_packets.clear()
+	timed_ack_lost = 0
+	timed_ack_delivered = 0
+	_timed_ack_sequence = 0
+	_received_ack_sequence = -1
+	for status in timed_command_ack_counts:
+		timed_command_ack_counts[status] = 0
+	timed_command_drops = 0
+	timed_command_expirations = 0
+	timed_command_deliveries = 0
 	joint_denials = 0
 	joint_denial_streak = 0
 	joint_max_denial_streak = 0
@@ -2364,7 +1833,7 @@ func _noisy(
 	min_value: float = -1.0,
 	max_value: float = 1.0
 ) -> float:
-	if not obs_noise or std <= 0.0:
+	if (drone != null and drone.domain_model != null and drone.domain_model.has_source("localization")) or not obs_noise or std <= 0.0:
 		return clampf(value, min_value, max_value)
 
 	return clampf(

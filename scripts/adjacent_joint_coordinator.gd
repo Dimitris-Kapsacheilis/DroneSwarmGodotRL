@@ -1,6 +1,7 @@
 extends RefCounted
 
 const Geometry = preload("res://scripts/adjacent_joint_geometry.gd")
+var onboard_arbitration := false
 var ages: Dictionary = {}
 var raw_conflicts := 0
 var predicted_boxes := 0
@@ -87,7 +88,51 @@ func check_paths(paths: Array, shapes_list: Array, grid: Node) -> Dictionary:
 	return {"conflict": conflict, "boxes": boxes, "box_only": box_only,
 		"same_cell": same_cell, "center": center, "closest": closest}
 
+# Estimated mode uses localization snapshots and an explicit uncertainty margin.
+# Shapes remain world aligned, as in the truth coordinator.
+func safety_position(drone: Node, estimated: bool) -> Vector3:
+	if not estimated:
+		return drone.global_position
+	var model = drone.domain_model
+	return model.estimated_position(drone.drone_id, drone.global_position) if model != null else drone.global_position
+
+func estimated_shapes(shape: Array, drone: Node, estimated: bool) -> Array:
+	if not estimated:
+		return shape
+	var model = drone.domain_model
+	var age: int = int(model.localization_age.get(drone.drone_id, 0)) if model != null and model.active else 0
+	if model == null or not model.active:
+		return shape
+	# Bound stale position uncertainty by maximum simulated travel per tick.
+	# The fixed term bounds the currently configured per-axis localization error.
+	var nav = drone.get_node_or_null("Navigator")
+	var maximum_speed: float = nav.effective_speed() * 1.20 if nav != null else 120.0
+	var tick_seconds := Engine.time_scale / Engine.physics_ticks_per_second
+	var margin: float = 0.34 * maxf(1.0, model.severity) + age * maximum_speed * tick_seconds
+	var expanded := []
+	for item: Dictionary in shape:
+		var copy := item.duplicate()
+		copy.half = Vector3(item.half) + Vector3.ONE * margin
+		expanded.append(copy)
+	return expanded
+
+func estimate_stale(drone: Node) -> bool:
+	var model = drone.domain_model
+	if model == null or not model.active:
+		return false
+	return not model.has_source("localization") or int(model.localization_age.get(drone.drone_id, 0)) > 3
+
 func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: String) -> void:
+	if onboard_arbitration:
+		dispatch_onboard(agents, actions, swarm, grid)
+		return
+	var estimated := mode == "estimated"
+	if estimated:
+		mode = "enforce"
+		for drone in swarm.drones:
+			if estimate_stale(drone):
+				stop_infeasible(swarm, "stale localization")
+				return
 	var roster: Array = swarm.drones.duplicate()
 	roster.sort_custom(func(a, b): return a.drone_id < b.drone_id)
 	var requests := {}
@@ -104,13 +149,22 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 			if mode == "enforce":
 				stop_infeasible(swarm, "unsupported geometry")
 				return
-		shape_list.append(shape)
+		shape_list.append(estimated_shapes(shape, drone, estimated))
+		var timed: Dictionary = controller.take_timed_command()
+		var action = requests.get(drone.drone_id)
 		var ready: bool = controller.is_ready_for_decision() and requests.has(drone.drone_id)
-		var proposal: Dictionary = controller.adjacent_proposal(requests[drone.drone_id]) if ready else {}
+		var dropped := false
+		if not timed.is_empty():
+			action = timed.action
+			ready = true
+			dropped = bool(timed.get("dropped", false) or timed.get("expired", false))
+		elif ready and mode == "enforce" and controller.queue_timed_command(action):
+			ready = false
+		var proposal: Dictionary = controller.adjacent_proposal(action) if ready and not dropped else {}
 		var targets: Array = nav.current_path.duplicate() if nav.has_target else []
-		tick_distance = nav.flight_speed * Engine.time_scale / Engine.physics_ticks_per_second
-		records.append({"id": drone.drone_id, "controller": controller, "start": drone.global_position,
-			"ready": ready, "proposal": proposal, "targets": targets, "distance": nav.flight_speed * Engine.time_scale / Engine.physics_ticks_per_second})
+		tick_distance = nav.effective_speed() * Engine.time_scale / Engine.physics_ticks_per_second
+		records.append({"id": drone.drone_id, "controller": controller, "start": safety_position(drone, estimated),
+			"ready": ready, "action": action, "dropped": dropped, "proposal": proposal, "targets": targets, "nav": nav, "distance": nav.conservative_tick_distance()})
 	if shape_list.any(func(s): return s.is_empty()):
 		for i in range(agents.size()):
 			if agents[i].is_ready_for_decision():
@@ -131,14 +185,14 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 		if rec.ready and prop.get("valid", false) and not prop.get("hold", false):
 			movers.append(i)
 			if rec.distance > 0.0:
-				horizon = maxi(horizon, ceili(Vector3(rec.start).distance_to(prop.end) / rec.distance))
+				horizon = maxi(horizon, rec.nav.prediction_horizon(Vector3(rec.start).distance_to(prop.end), 1))
 		if not rec.targets.is_empty() and rec.distance > 0:
 			var distance_left := 0.0
 			var cursor: Vector3 = rec.start
 			for target: Vector3 in rec.targets:
 				distance_left += cursor.distance_to(target)
 				cursor = target
-			horizon = maxi(horizon, ceili(distance_left / rec.distance) + rec.targets.size())
+			horizon = maxi(horizon, rec.nav.prediction_horizon(distance_left, rec.targets.size()))
 	for rec in records:
 		if rec.ready and (not rec.proposal.get("valid", false) or rec.proposal.get("hold", false)):
 			ages.erase(rec.id)
@@ -150,15 +204,20 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 	var best_tie := -1
 	var raw: Dictionary = {}
 	var selected_paths := []
+	# Each vehicle has at most two forecasts for this arbitration. Reuse
+	# them across masks so motor integration is independent of mask count.
+	var base_paths := []
+	var move_paths := {}
+	for i in range(records.size()):
+		var rec: Dictionary = records[i]
+		base_paths.append(rec.nav.predict_path(rec.start, rec.targets, horizon, rec.nav.prediction_tick() + 1))
+		if i in movers:
+			move_paths[i] = rec.nav.predict_path(rec.start, [rec.proposal.end], horizon, rec.nav.prediction_tick() + 1)
 	for mask in range(1 << movers.size()):
-		var paths := []
-		for i in range(records.size()):
-			var rec: Dictionary = records[i]
-			var targets: Array = rec.targets
-			var bit := movers.find(i)
-			if bit >= 0 and (mask & (1 << bit)):
-				targets = [rec.proposal.end]
-			paths.append(Geometry.predict(rec.start, targets, rec.distance, horizon))
+		var paths: Array = base_paths.duplicate()
+		for bit in range(movers.size()):
+			if mask & (1 << bit):
+				paths[movers[bit]] = move_paths[movers[bit]]
 		var result := check_paths(paths, shape_list, grid)
 		if mask == (1 << movers.size()) - 1:
 			raw = result
@@ -208,7 +267,7 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 				pending_event.agents[i]["denial_causes"] = {"infeasible": true}
 		var stops := []
 		for rec in records:
-			stops.append(Geometry.predict(rec.start, [], tick_distance, horizon))
+			stops.append(rec.nav.predict_hold_path(rec.start, horizon, rec.nav.prediction_tick() + 1))
 		if check_paths(stops, shape_list, grid).conflict:
 			if mode == "enforce":
 				denials += movers.size()
@@ -242,7 +301,7 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 				denied_infeasible += 1
 			else:
 				var hypothetical: Array = selected_paths.duplicate(true)
-				hypothetical[movers[bit]] = Geometry.predict(rec.start, [rec.proposal.end], rec.distance, horizon)
+				hypothetical[movers[bit]] = rec.nav.predict_path(rec.start, [rec.proposal.end], horizon, rec.nav.prediction_tick() + 1)
 				var reason := check_paths(hypothetical, shape_list, grid)
 				if not pending_event.is_empty():
 					pending_event.agents[movers[bit]]["denial_causes"] = {
@@ -258,53 +317,81 @@ func dispatch(agents: Array, actions: Array, swarm: Node, grid: Node, mode: Stri
 		rec.controller.joint_wait = not granted
 		if granted and mode == "enforce":
 			rec.controller.joint_denial_streak = 0
-	for i in range(agents.size()):
-		if agents[i].is_ready_for_decision():
-			var proposal: Dictionary = {}
-			for rec in records:
-				if rec.id == agents[i].drone.drone_id:
-					proposal = rec.proposal
-					break
-			agents[i].set_action(actions[i], proposal.get("values"))
+	for agent in agents:
+		for rec in records:
+			if rec.id == agent.drone.drone_id and rec.ready:
+				if rec.dropped:
+					agent.joint_wait = true
+				elif rec.controller.joint_wait:
+					agent.ack_timed_command("denied")
+				else:
+					agent.ack_timed_command("accepted")
+				agent.set_action(rec.action, rec.proposal.get("values"))
+				break
 	for rec in records:
 		rec.controller.joint_wait = false
 
 # Called before Navigators move. A changed commitment is checked as a complete set.
 func revalidate(swarm: Node, grid: Node) -> void:
+	if onboard_arbitration:
+		for drone in swarm.drones:
+			var nav = drone.get_node("Navigator")
+			if nav.has_target and not onboard_safe(drone, nav.current_path, swarm, grid):
+				nav.cancel_current_target(true)
+		return
+	var estimated: bool = swarm.get_parent().get("adjacent_safety") == "estimated"
 	var paths := []
 	var stops := []
 	var geometry := []
 	for drone in swarm.drones:
+		if estimated and estimate_stale(drone):
+			stop_infeasible(swarm, "stale localization")
+			return
 		var nav = drone.get_node("Navigator")
 		var shape := shapes(drone)
 		if shape.is_empty():
 			stop_infeasible(swarm, "unsupported geometry")
 			return
-		geometry.append(shape)
-		var distance: float = nav.flight_speed * Engine.time_scale / Engine.physics_ticks_per_second
+		geometry.append(estimated_shapes(shape, drone, estimated))
+		var start := safety_position(drone, estimated)
+		var distance: float = nav.conservative_tick_distance()
 		var targets: Array = nav.current_path if nav.has_target else []
-		var ticks := maxi(2, ceili(drone.global_position.distance_to(targets.back()) / maxf(distance, 0.000001))) if not targets.is_empty() else 2
-		paths.append(Geometry.predict(drone.global_position, targets, distance, ticks))
-		stops.append(Geometry.predict(drone.global_position, [], distance, ticks))
+		var distance_left := 0.0
+		var cursor := start
+		for target in targets:
+			distance_left += cursor.distance_to(target)
+			cursor = target
+		var ticks: int = nav.prediction_horizon(distance_left, targets.size()) if not targets.is_empty() else 2
+		paths.append(nav.predict_path(start, targets, ticks, nav.prediction_tick()))
+		stops.append(nav.predict_hold_path(start, ticks, nav.prediction_tick()))
 	# Paths with different lengths must be extended at their destinations.
 	var blocked := false
 	for drone in swarm.drones:
 		var nav = drone.get_node("Navigator")
 		var controller = drone.get_node("AIController3D")
 		if nav.has_target:
-			var start: Vector3 = drone.global_position
+			var start: Vector3 = safety_position(drone, estimated)
 			var target: Vector3 = nav.current_target_pos
-			if not grid.is_straight_path_safe(nav._edge_start, grid.world_to_grid(target), controller.penalize_nfz_entry_in_simulation):
-				blocked = true
-			if controller._evaluate_dynamic_clearance(start, target, 0, controller._get_obstacles(), []).y < 0:
-				blocked = true
+			if estimated:
+				if not grid.policy_trace_safe(grid.world_to_grid(start), grid.world_to_grid(target), controller.penalize_nfz_entry_in_simulation):
+					blocked = true
+			else:
+				if not grid.is_straight_path_safe(nav._edge_start, grid.world_to_grid(target), controller.penalize_nfz_entry_in_simulation):
+					blocked = true
+				if controller._evaluate_dynamic_clearance(start, target, 0, controller._get_obstacles(), []).y < 0:
+					blocked = true
 	var longest := 0
 	for path in paths:
 		longest = maxi(longest, path.size())
+	# Recompute every path to the common horizon, including stationkeeping
+	# and residual braking after shorter commitments finish.
 	for i in range(paths.size()):
-		while paths[i].size() < longest:
-			paths[i].append(paths[i].back())
-			stops[i].append(stops[i].back())
+		var drone = swarm.drones[i]
+		var nav = drone.get_node("Navigator")
+		var start := safety_position(drone, estimated)
+		var targets: Array = nav.current_path if nav.has_target else []
+		paths[i] = nav.predict_path(start, targets, longest - 1, nav.prediction_tick())
+		stops[i] = nav.predict_hold_path(start, longest - 1, nav.prediction_tick())
 	if not blocked and not check_paths(paths, geometry, grid).conflict:
 		return
 	if check_paths(stops, geometry, grid).conflict:
@@ -322,6 +409,81 @@ func stop_infeasible(swarm: Node, reason: String) -> void:
 		if nav.has_target:
 			nav.cancel_current_target(true)
 	swarm.trigger_swarm_failure("Safety infeasible: " + reason)
+
+# Each receiver evaluates only its own commitment and delivered peer estimates.
+# Missing or stale information prevents a new commitment.
+func onboard_safe(drone: Node, targets: Array, swarm: Node, grid: Node) -> bool:
+	var model = drone.domain_model
+	if model == null or estimate_stale(drone):
+		return false
+	var nav = drone.get_node("Navigator")
+	var start := safety_position(drone, true)
+	var cursor := start
+	var length := 0.0
+	for target: Vector3 in targets:
+		if not grid.policy_trace_safe(grid.world_to_grid(cursor), grid.world_to_grid(target), false, drone.drone_id):
+			return false
+		length += cursor.distance_to(target)
+		cursor = target
+	var horizon: int = maxi(2, nav.prediction_horizon(length, targets.size()))
+	var own: Array = nav.predict_path(start, targets, horizon, nav.prediction_tick() + 1)
+	var own_shape := estimated_shapes(shapes(drone), drone, true)
+	if own_shape.is_empty():
+		return false
+	var dt := Engine.time_scale / Engine.physics_ticks_per_second
+	for peer in swarm.drones:
+		if peer.drone_id == drone.drone_id:
+			continue
+		var received: Dictionary = model.onboard_peer(drone.drone_id, peer.drone_id)
+		if received.is_empty():
+			return false
+		var state: Dictionary = received.state
+		var velocity: Vector3 = state.vel
+		var origin: Vector3 = Vector3(state.pos) + velocity * dt * int(received.age)
+		var peer_path := []
+		for step in range(own.size()):
+			peer_path.append(origin + velocity * dt * step)
+		var peer_shape := shapes(peer)
+		if peer_shape.is_empty():
+			return false
+		var peer_nav = peer.get_node("Navigator")
+		var maximum_speed: float = peer_nav.effective_speed() * 1.20
+		var margin: float = 0.34 * maxf(1.0, model.severity) + float(received.age + 1) * dt * maximum_speed
+		for item: Dictionary in peer_shape:
+			item.half = Vector3(item.half) + Vector3.ONE * margin
+		if check_paths([own, peer_path], [own_shape, peer_shape], grid).conflict:
+			return false
+	return true
+
+func dispatch_onboard(agents: Array, actions: Array, swarm: Node, grid: Node) -> void:
+	for i in range(agents.size()):
+		var agent = agents[i]
+		var action = actions[i]
+		var timed: Dictionary = agent.take_timed_command()
+		if not timed.is_empty():
+			action = timed.action
+			if timed.get("dropped", false) or timed.get("expired", false):
+				agent.joint_wait = true
+				agent.set_action(action)
+				agent.joint_wait = false
+				continue
+		elif not agent.is_ready_for_decision() or agent.queue_timed_command(action):
+			continue
+		var proposal: Dictionary = agent.adjacent_proposal(action)
+		var granted: bool = proposal.get("valid", false)
+		if granted and not proposal.get("hold", false):
+			granted = onboard_safe(agent.drone, [proposal.end], swarm, grid)
+			valid_requests += 1
+			if granted:
+				selected_moves += 1
+			else:
+				denials += 1
+				denied_infeasible += 1
+		agent.joint_wait = not granted
+		agent.ack_timed_command("accepted" if granted else "denied")
+		agent.set_action(action, proposal.get("values"))
+		agent.joint_wait = false
+	decisions += 1
 
 
 func finish_trace(swarm: Node) -> void:

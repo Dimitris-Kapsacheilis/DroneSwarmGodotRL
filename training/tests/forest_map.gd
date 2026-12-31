@@ -41,6 +41,13 @@ func _run() -> void:
 	spawner.reset_forest_sequence(42)
 	spawner.reset_obstacles()
 	valid = valid and first != second and first == _layout(spawner)
+	var model = preload("res://scripts/domain_randomization.gd").new()
+	model.map_family_override = "corridor"
+	spawner.domain_map = model.map_parameters()
+	spawner.domain_map.cluster_fraction = 1.0
+	spawner.reset_obstacles()
+	for body in spawner.placed_obstacles:
+		valid = valid and absf(body.position.z - 15.0) >= spawner.domain_map.corridor_half_width
 	if valid:
 		print("Passed forest map: %d trees, registered and reproducible" % count)
 	else:

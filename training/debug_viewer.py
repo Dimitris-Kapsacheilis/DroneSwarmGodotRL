@@ -1,5 +1,6 @@
 """Interactive rendered coverage viewer. No training or benchmark output."""
 import argparse
+import subprocess
 import tkinter as tk
 from tkinter import ttk
 from types import SimpleNamespace
@@ -19,15 +20,28 @@ from train_sb3 import ENV_OPTIONS, open_environment
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run', required=True, help='Training run directory')
-    parser.add_argument('--model', required=True, help='Saved PPO checkpoint')
+    parser.add_argument('--run', help='Training run directory')
+    parser.add_argument('--model', help='Saved PPO checkpoint')
     parser.add_argument('--godot_path', required=True)
+    parser.add_argument('--wildlife_only', action='store_true',
+                        help='Open the standalone wildlife scene without a checkpoint')
+    parser.add_argument('--inspection', action='store_true',
+                        help='Inspect wildlife, scripted drones, grid and colliders without training')
     parser.add_argument('--seed', type=int, default=8000010)
     parser.add_argument('--policy_seed', type=int, default=19213)
     parser.add_argument('--port', type=int, default=49340)
     parser.add_argument('--speedup', type=int, default=1)
     args = parser.parse_args()
     from pathlib import Path
+    if args.wildlife_only or args.inspection:
+        project = Path(__file__).resolve().parents[1]
+        subprocess.run([str(Path(args.godot_path).resolve()), '--path', str(project),
+                        'res://scenes/wildlife_viewer.tscn', '--', f'--seed={args.seed}']
+                       + (['--inspection'] if args.inspection else []),
+                       check=True)
+        return
+    if not args.run or not args.model:
+        parser.error('--run and --model are required unless --wildlife_only is used')
     worlds = read_settings(Path(args.run) / 'parameters.txt', 'Godot')['worlds']
     options = SimpleNamespace(**dict.fromkeys((*ENV_OPTIONS, 'speedup', 'action_repeat', 'macro_actions')))
     options.collision_penalty = None

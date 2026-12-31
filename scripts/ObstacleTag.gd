@@ -19,6 +19,10 @@ enum ObstacleCategory {
 var track_id: int = 0
 var last_position: Vector3 = Vector3.ZERO
 var estimated_velocity: Vector3 = Vector3.ZERO
+var estimated_acceleration := Vector3.ZERO
+var angular_speed := 0.0
+var _previous_basis := Basis.IDENTITY
+var _velocity_initialized := false
 
 static var _next_id: int = 1000
 
@@ -28,6 +32,7 @@ func _ready() -> void:
 	var parent = get_parent() as Node3D
 	if parent:
 		last_position = parent.global_position
+		_previous_basis = parent.global_basis.orthonormalized()
 
 func _physics_process(delta: float) -> void:
 	if delta <= 0.0:
@@ -38,7 +43,13 @@ func _physics_process(delta: float) -> void:
 		
 	var current_pos = parent.global_position
 	# Compute instantaneous linear velocity for SLAM/EKF tracking
-	estimated_velocity = (current_pos - last_position) / delta
+	var next_velocity: Vector3 = (current_pos - last_position) / delta
+	estimated_acceleration = (next_velocity - estimated_velocity) / delta if _velocity_initialized else Vector3.ZERO
+	estimated_velocity = next_velocity
+	_velocity_initialized = true
+	var current_basis: Basis = parent.global_basis.orthonormalized()
+	angular_speed = _previous_basis.get_rotation_quaternion().angle_to(current_basis.get_rotation_quaternion()) / delta
+	_previous_basis = current_basis
 	last_position = current_pos
 
 ## Returns the SLAM telemetry payload dictionary for drone sensor fusion

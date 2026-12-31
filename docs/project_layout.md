@@ -9,7 +9,9 @@
 | `scenes/sandbox.tscn` | Interactive sensor, camera, flight, and map checks on the same core simulator. |
 | `scenes/airsim/octomap_viewer.tscn` | Optional standalone AirSim/OctoMap viewer. The sandbox can also use the shared OctoMap receiver. |
 | `scripts/swarm_controller.gd` | Swarm lifecycle, spawn positions, and shared episode failure. |
-| `scripts/ai_controller_3d.gd`, `scripts/navigator.gd` | Policy observations, actions, rewards, and waypoint execution. |
+| `scripts/ai_controller_3d.gd`, `scripts/navigator.gd` | Controller state, action orchestration, and waypoint execution. |
+| `scripts/drone_observations.gd`, `scripts/drone_safety.gd` | Observation construction and dynamic clearance calculations. |
+| `scripts/drone_rewards.gd`, `scripts/drone_episode_metrics.gd` | Reward calculation and terminal reporting. Stateless helpers use the controller's existing state. |
 | `scripts/grid_manager.gd`, `scripts/missions/` | Occupancy, sensors, coverage, patrol heat, and trail rendering. |
 | `addons/godot_rl_agents/` | Vendored bridge with project-specific sync, terminal metrics and macro decision readiness. |
 
@@ -20,6 +22,7 @@ Change a mission's scoring in the mission and controller code, not in the Python
 | Start here | Use |
 | --- | --- |
 | `training/Start-Patrol.ps1` | Standard patrol training. Uses `train_sb3.py` and the macro collector in `macro_ppo.py`. |
+| `training/training_options.py`, `training/training_environment.py`, `training/training_export.py` | Training arguments, simulator lifecycle, and model export used by `train_sb3.py`. |
 | `training/Test-Patrol.ps1` | Headless evaluation or rendered replay. Uses `evaluate.py` and restores the recorded environment settings. |
 | `training/Test-Project.ps1` | Python unit tests, Godot grid and avoidance checks, and Godot/Python integration. Add `-Render` to test the trail and sandbox UI. |
 | `training/tests/` | Automated fixtures; not required by the exported game. |

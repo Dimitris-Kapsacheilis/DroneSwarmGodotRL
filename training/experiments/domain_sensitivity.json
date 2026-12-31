@@ -1,0 +1,140 @@
+[
+  {
+    "name": "reference",
+    "severity": 0
+  },
+  {
+    "name": "localization_1",
+    "severity": 0.5,
+    "sources": [
+      "localization"
+    ]
+  },
+  {
+    "name": "localization_2",
+    "severity": 1.0,
+    "sources": [
+      "localization"
+    ]
+  },
+  {
+    "name": "sensing_1",
+    "severity": 0.5,
+    "sources": [
+      "sensing"
+    ]
+  },
+  {
+    "name": "sensing_2",
+    "severity": 1.0,
+    "sources": [
+      "sensing"
+    ]
+  },
+  {
+    "name": "communications_1",
+    "severity": 0.5,
+    "sources": [
+      "communications"
+    ]
+  },
+  {
+    "name": "communications_2",
+    "severity": 1.0,
+    "sources": [
+      "communications"
+    ]
+  },
+  {
+    "name": "motion_1",
+    "severity": 0.5,
+    "sources": [
+      "motion"
+    ]
+  },
+  {
+    "name": "motion_2",
+    "severity": 1.0,
+    "sources": [
+      "motion"
+    ]
+  },
+  {
+    "name": "wind_1",
+    "severity": 0.5,
+    "sources": [
+      "wind"
+    ]
+  },
+  {
+    "name": "wind_2",
+    "severity": 1.0,
+    "sources": [
+      "wind"
+    ]
+  },
+  {
+    "name": "map_1",
+    "severity": 0.5,
+    "sources": [
+      "map"
+    ]
+  },
+  {
+    "name": "map_2",
+    "severity": 1.0,
+    "sources": [
+      "map"
+    ]
+  },
+  {
+    "name": "battery_1",
+    "severity": 0.5,
+    "sources": [
+      "battery"
+    ]
+  },
+  {
+    "name": "battery_2",
+    "severity": 1.0,
+    "sources": [
+      "battery"
+    ]
+  },
+  {
+    "name": "gust_braking",
+    "severity": 1,
+    "sources": [
+      "wind",
+      "motion"
+    ]
+  },
+  {
+    "name": "stale_tracks",
+    "severity": 1,
+    "sources": [
+      "communications",
+      "sensing"
+    ]
+  },
+  {
+    "name": "reserve_detour",
+    "severity": 1,
+    "sources": [
+      "map",
+      "battery"
+    ]
+  },
+  {
+    "name": "half",
+    "severity": 0.5
+  },
+  {
+    "name": "full",
+    "severity": 1
+  },
+  {
+    "name": "stress",
+    "severity": 1.5
+  }
+]

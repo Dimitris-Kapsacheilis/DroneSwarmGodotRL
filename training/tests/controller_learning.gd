@@ -188,7 +188,8 @@ func _check_clearance() -> void:
 	var peer_nav: Node = swarm.drones[1].get_node("Navigator")
 	peer_nav.velocity = Vector3.LEFT * 60.0
 	var with_distant_peer: Array = controller.get_obs()["obs"]
-	_check(clear[81] > 0.0 and is_equal_approx(clear[81], with_distant_peer[81]),
+	var clearance_offset: int = 11 + 3 * controller.max_tracked_frontiers + 3 * controller.max_tracked_nfz + 8 * controller.max_tracked_obstacles + 8 * controller.max_tracked_teammates + 7
+	_check(clear[clearance_offset] > 0.0 and is_equal_approx(clear[clearance_offset], with_distant_peer[clearance_offset]),
 		"A distant approaching teammate changed the clearance required for a stationary obstacle")
 	controller.set_action({"step_00": 0, "step_01": 0, "step_02": 0, "step_03": 0})
 	_check(nav.has_target, "The planner rejected a clear route because of an unrelated distant teammate")
@@ -196,7 +197,7 @@ func _check_clearance() -> void:
 	swarm.drones[1].reset_flight_state(drone.global_position + Vector3.RIGHT * 3.5)
 	peer_nav.velocity = Vector3.LEFT * 60.0
 	var approaching: Array = controller.get_obs()["obs"]
-	_check(approaching[81] < 0.0, "A nearby closing teammate lost its clearance margin")
+	_check(approaching[clearance_offset] < 0.0, "A nearby closing teammate lost its clearance margin")
 	controller.set_action({"step_00": 0, "step_01": 0, "step_02": 0, "step_03": 0})
 	_check(not nav.has_target, "The planner accepted a route through an approaching teammate")
 	obstacle.global_position = drone.global_position + Vector3.BACK * 1.5

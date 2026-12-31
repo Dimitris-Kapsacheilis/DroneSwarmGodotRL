@@ -48,28 +48,34 @@ func _init_camera_mode() -> void:
 		_:
 			projection = Camera3D.PROJECTION_PERSPECTIVE
 
-func _unhandled_input(event: InputEvent) -> void:
-	if current_mode != CameraMode.MANUAL:
+func _release_mouse() -> void:
+	if is_active_for_input:
+		is_active_for_input = false
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT or what == NOTIFICATION_EXIT_TREE:
+		_release_mouse()
+
+func _input(event: InputEvent) -> void:
+	if current_mode != CameraMode.MANUAL or not is_current():
+		_release_mouse()
 		return
-		
-	# Right-click drag to look around in manual mode
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_ESCAPE:
+			_release_mouse()
+		elif event.keycode == KEY_F:
+			reset_manual_camera_view()
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_RIGHT:
 		if event.pressed:
-			Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 			is_active_for_input = true
+			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 		else:
-			Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
-			is_active_for_input = false
-
+			_release_mouse()
 	if is_active_for_input and event is InputEventMouseMotion:
-		yaw -= event.relative.x * 0.005
-		pitch -= event.relative.y * 0.005
-		pitch = clamp(pitch, -1.57, 1.57)
+		yaw -= event.screen_relative.x * 0.005
+		pitch = clampf(pitch - event.screen_relative.y * 0.005, -1.57, 1.57)
 		rotation = Vector3(pitch, yaw, 0.0)
-
-	# Press 'F' to refocus onto the drones / grid center
-	if event is InputEventKey and event.pressed and event.keycode == KEY_F:
-		reset_manual_camera_view()
 
 func _process(delta: float) -> void:
 	match current_mode:
@@ -121,32 +127,26 @@ func reset_manual_camera_view() -> void:
 	_manual_initialized = true
 
 func _manual_camera_movement(delta: float) -> void:
-	if get_tree().root.gui_get_focus_owner() != null:
+	# Allow camera movement with a focused button, while leaving text entry alone.
+	var focus := get_viewport().gui_get_focus_owner()
+	if focus is LineEdit or focus is TextEdit:
 		return
-	# Only move if right click is holding or if key is pressed
-	var move_speed = 40.0 * delta
-	var forward = -global_transform.basis.z
-	var right = global_transform.basis.x
-	var up = Vector3.UP
-
-	var move_vec = Vector3.ZERO
-	if Input.is_action_pressed("pitch_up") or Input.is_key_pressed(KEY_W):
-		move_vec += forward
-	if Input.is_action_pressed("pitch_down") or Input.is_key_pressed(KEY_S):
-		move_vec -= forward
-	if Input.is_action_pressed("roll_left") or Input.is_key_pressed(KEY_A):
-		move_vec -= right
-	if Input.is_action_pressed("roll_right") or Input.is_key_pressed(KEY_D):
-		move_vec += right
-	if Input.is_action_pressed("thrust_up") or Input.is_key_pressed(KEY_E):
-		move_vec += up
-	if Input.is_action_pressed("thrust_down") or Input.is_key_pressed(KEY_Q):
-		move_vec -= up
-
-	if Input.is_key_pressed(KEY_SHIFT):
-		move_speed *= 2.5
-
-	global_position += move_vec * move_speed
+	var direction := Vector3.ZERO
+	var view_axes := global_transform.basis.orthonormalized()
+	if Input.is_physical_key_pressed(KEY_W):
+		direction -= view_axes.z
+	if Input.is_physical_key_pressed(KEY_S):
+		direction += view_axes.z
+	if Input.is_physical_key_pressed(KEY_A):
+		direction -= view_axes.x
+	if Input.is_physical_key_pressed(KEY_D):
+		direction += view_axes.x
+	if Input.is_physical_key_pressed(KEY_E):
+		direction += Vector3.UP
+	if Input.is_physical_key_pressed(KEY_Q):
+		direction -= Vector3.UP
+	var speed := 100.0 if Input.is_physical_key_pressed(KEY_SHIFT) else 40.0
+	global_position += direction.normalized() * speed * delta
 
 # =========================================================================
 # FOLLOW & ORTHOGRAPHIC MODES

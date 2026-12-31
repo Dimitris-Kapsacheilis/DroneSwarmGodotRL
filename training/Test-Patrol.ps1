@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('legacy', 'shadow', 'enforce')][string]$AdjacentSafety,
+    [switch]$MovingObstacles,
+    [ValidateSet('legacy', 'shadow', 'enforce', 'estimated')][string]$AdjacentSafety,
     [Parameter(Mandatory)][string]$Run,
     [string[]]$Checkpoints,
     [ValidateSet('open', 'standard', 'cluttered', 'forest')][string[]]$Scenarios,
@@ -73,6 +74,7 @@ if ($LegacyContract) { $evalArgs += '--legacy_contract' }
 
 Push-Location -LiteralPath $project
 try {
+    if ($MovingObstacles) { $evalArgs += "--moving_obstacles" }
     & $python -u $evaluator @evalArgs
     $evaluationExitCode = $LASTEXITCODE
 } finally {

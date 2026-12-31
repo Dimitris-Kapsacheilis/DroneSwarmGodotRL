@@ -1,5 +1,6 @@
 [CmdletBinding()]
 param(
+    [switch]$MovingObstacles,
     [ValidateSet('legacy', 'shadow', 'enforce')][string]$AdjacentSafety,
     [ValidateRange(1, 2147483647)][int]$Steps = 50000,
     [ValidateRange(0, 2147483646)][int]$Seed = 1,
@@ -80,6 +81,7 @@ if ($ResumeFrom) {
 
 Push-Location -LiteralPath $project
 try {
+    if ($MovingObstacles) { $trainArgs += "--moving_obstacles" }
     & $python -u $trainer @trainArgs
     $trainerExitCode = $LASTEXITCODE
 } finally {

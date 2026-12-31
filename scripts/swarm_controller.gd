@@ -3,6 +3,7 @@ extends Node3D
 
 const Drone = preload("res://scripts/drone.gd")
 const JointGeometry = preload("res://scripts/adjacent_joint_geometry.gd")
+const RecoveryPlanner = preload("res://scripts/recovery_planner.gd")
 var rng = RandomNumberGenerator.new()
 
 @export var drone_packed_scene: PackedScene
@@ -26,13 +27,113 @@ var collision_event: Dictionary = {}
 var _bumper_intervals: Dictionary = {}
 var ignored_transient_bumpers := 0
 var observed_bumper_callbacks := 0
+var recovery_active := false
+var recovery_vehicle := -1
+var recovery_home: Dictionary = {}
+var recovery_route: Array = []
+var recovery_ticks := 0
+var recovery_moves := 0
+var recovery_stall_ticks := 0
+var recovery_land := false
+var recovery_stage := "return"
+var recovery_settle_ticks := 0
+
+func is_recovering() -> bool:
+	return recovery_active
+
+func begin_recovery(id: int, land: bool = false) -> void:
+	if recovery_active or swarm_failed:
+		return
+	recovery_active = true
+	recovery_vehicle = id
+	recovery_route.clear()
+	recovery_ticks = 0
+	recovery_moves = 0
+	recovery_stall_ticks = 0
+	recovery_land = land
+	recovery_stage = "return"
+	recovery_settle_ticks = 0
+	for drone in drones:
+		var controller = drone.get_node("AIController3D")
+		if controller.has_method("cancel_pending_timed_command"):
+			controller.cancel_pending_timed_command()
+		drone.get_node("Navigator").cancel_current_target()
+
+func _recovery_tick() -> void:
+	if not recovery_active or swarm_failed:
+		return
+	recovery_ticks += 1
+	if recovery_ticks > 12000:
+		trigger_swarm_failure("Recovery Timeout")
+		return
+	var drone: Drone = null
+	for candidate in drones:
+		if candidate.drone_id == recovery_vehicle:
+			drone = candidate
+			break
+	if drone == null or not recovery_home.has(recovery_vehicle):
+		trigger_swarm_failure("Recovery Invalid Vehicle")
+		return
+	var nav = drone.get_node("Navigator")
+	if nav.has_target:
+		return
+	var domain = drone.domain_model
+	var position: Vector3 = domain.estimated_position(drone.drone_id, drone.global_position) if domain != null else drone.global_position
+	var cell: Vector3i = grid_manager.world_to_grid(position)
+	var home: Vector3i = recovery_home[recovery_vehicle]
+	var pad := Vector3i(home.x, 0, home.z)
+	if recovery_land and recovery_stage == "return" and cell == home and position.distance_to(grid_manager.grid_to_world(home)) < 0.5 * grid_manager.cell_size:
+		recovery_stage = "descend"
+		nav.landing_approach = true
+	var goal: Vector3i = pad if recovery_land and recovery_stage != "return" else home
+	var goal_position: Vector3 = grid_manager.grid_to_world(goal)
+	if recovery_land and recovery_stage != "return" and cell == pad and position.distance_to(goal_position) < 0.25 * grid_manager.cell_size:
+		recovery_stage = "settle"
+		# The navigator checks velocity and attitude in addition to position.
+		# Require consecutive stable ticks before disabling the motors.
+		if nav.can_land_at(goal_position):
+			recovery_settle_ticks += 1
+		else:
+			recovery_settle_ticks = 0
+		if recovery_settle_ticks >= 10:
+			nav.mark_landed()
+			recovery_active = false
+			var verified: bool = drone.global_position.distance_to(goal_position) < 0.25 * grid_manager.cell_size
+			trigger_swarm_failure("Recovery Landed" if verified else "Recovery Position Mismatch")
+		return
+	if not recovery_land and cell == home and position.distance_to(grid_manager.grid_to_world(home)) < 0.5 * grid_manager.cell_size:
+		recovery_active = false
+		# The decision uses the estimate. Independent scoring checks the true pose.
+		var verified: bool = drone.global_position.distance_to(grid_manager.grid_to_world(home)) < 0.5 * grid_manager.cell_size
+		trigger_swarm_failure("Recovery Completed" if verified else "Recovery Position Mismatch")
+		return
+	var observed: Dictionary = grid_manager.visited_cells
+	if domain != null and domain.onboard_arbitration:
+		observed = domain.local_free.get(drone.drone_id, {})
+	elif domain != null and (domain.active or drone.get_node("AIController3D").adjacent_safety == "estimated"):
+		observed = domain.known
+	recovery_route = RecoveryPlanner.route(cell, goal, observed, grid_manager.grid_size)
+	if recovery_land and recovery_stage == "descend" and recovery_route.is_empty():
+		recovery_route = RecoveryPlanner.approach(cell, goal, observed, grid_manager.grid_size)
+	if recovery_route.size() < 2:
+		recovery_stall_ticks += 1
+		if recovery_stall_ticks >= 120:
+			trigger_swarm_failure("Recovery Unreachable")
+		return
+	recovery_stall_ticks = 0
+	var next: Vector3i = recovery_route[1]
+	if not nav.start_direct_segment(next):
+		trigger_swarm_failure("Recovery Route Rejected")
+		return
+	recovery_moves += 1
+
 
 func _pair_key(first: int, second: int) -> String:
 	return "%d:%d" % [mini(first, second), maxi(first, second)]
 
 func _enforce_adjacent_contacts() -> bool:
 	var world := get_parent()
-	return world != null and world.get("adjacent_safety") == "enforce"
+	return world != null and world.get("adjacent_safety") in ["enforce", "estimated"]
 
 func accepts_peer_bumper(first: Node3D, second: Node3D) -> bool:
 	if not _enforce_adjacent_contacts():
@@ -98,8 +199,11 @@ func _physics_process(_delta: float) -> void:
 				first.get_node("AIController3D")._on_drone_collided(second)
 	for drone in drones:
 		_collision_positions[drone.get_instance_id()] = drone.global_position
+	_recovery_tick()
 var last_failure_reason: String = ""
 var layout_hash := ""
+var map_geometry_diagnostics: Dictionary = {}
+var encounter_targeted_starts := 0
 var start_state_hash := ""
 var spawn_valid := false
 var episode_id := 0
@@ -174,6 +278,18 @@ func reset_environment() -> void:
 	minimum_swept_separation = INF
 	_collision_positions.clear()
 	episode_id += 1
+	recovery_active = false
+	recovery_vehicle = -1
+	recovery_home.clear()
+	recovery_route.clear()
+	recovery_ticks = 0
+	recovery_moves = 0
+	recovery_stall_ticks = 0
+	recovery_land = false
+	recovery_stage = "return"
+	recovery_settle_ticks = 0
+	if world and world.has_method("reset_domain"):
+		world.reset_domain(world.domain_seed, episode_id, drones.size())
 	episode_start_frame = Engine.get_physics_frames()
 	swarm_failed = false
 	last_failure_reason = ""
@@ -198,10 +314,34 @@ func reset_environment() -> void:
 
 	# 4. Respawn drones
 	reset_swarm_pos()
+	map_geometry_diagnostics = {}
+	var domain_world := get_parent()
+	var geometry_domain = domain_world.get_domain_model() if domain_world and domain_world.has_method("get_domain_model") else null
+	if geometry_domain != null and geometry_domain.has_source("map"):
+		var clearances: Array = []
+		var obstacle_positions: Array = []
+		for drone in drones:
+			var controller := drone.get_node_or_null("AIController3D")
+			var clearance := 0.0
+			if is_rl_training and controller and controller.has_method("required_clearance"):
+				clearance = controller.required_clearance(controller.mpc_prediction_horizon - 1)
+			clearances.append(clearance)
+		for body in get_tree().get_nodes_in_group("obstacles"):
+			if body is Node3D and not body.is_queued_for_deletion():
+				obstacle_positions.append(body.global_position)
+		map_geometry_diagnostics = preload("res://scripts/map_geometry_diagnostics.gd").measure(grid_manager, drones, clearances, obstacle_positions)
+		if is_instance_valid(obstacle_spawner) and "domain_geometry_record" in obstacle_spawner:
+			map_geometry_diagnostics.merge(obstacle_spawner.domain_geometry_record)
+		map_geometry_diagnostics["requested_starts"] = drones.size()
+	if is_instance_valid(obstacle_spawner) and "encounter_record" in obstacle_spawner and not obstacle_spawner.encounter_record.is_empty():
+		map_geometry_diagnostics.merge(obstacle_spawner.encounter_record)
+		map_geometry_diagnostics["encounter_targeted_starts"] = encounter_targeted_starts
 	for drone in drones:
 		_collision_positions[drone.get_instance_id()] = drone.global_position
 	if not grid_manager.reset_route_mission(drones):
 		spawn_valid = false
+	if not map_geometry_diagnostics.is_empty():
+		map_geometry_diagnostics["generation_failed"] = not spawn_valid
 	if spawn_valid:
 		layout_hash = _layout_digest()
 		start_state_hash = _start_digest()
@@ -221,7 +361,13 @@ func reset_swarm_pos() -> void:
 
 	for i in range(drones.size()):
 		var drone = drones[i]
+		var world := get_parent()
+		drone.domain_model = world.get_domain_model() if world and world.has_method("get_domain_model") else null
+		var nav = drone.get_node_or_null("Navigator")
+		if nav:
+			nav.domain_model = drone.domain_model
 		drone.reset_flight_state(spawn_positions[i])
+		recovery_home[drone.drone_id] = grid_manager.world_to_grid(spawn_positions[i])
 
 # Quantize world coordinates to 1e-4 units and sort unordered geometry.
 func _quantized(v: Vector3) -> Array:
@@ -299,29 +445,48 @@ func _start_digest() -> String:
 
 func _find_spawn_positions(count: int) -> Array[Vector3]:
 	var result: Array[Vector3] = []
+	encounter_targeted_starts = 0
 	if not is_instance_valid(grid_manager):
 		for i in range(count):
 			result.append(default_spawn_position + Vector3(i * min_drone_spawn_distance, 0, 0))
 		return result
 
 	var grid_size: Vector3i = grid_manager.grid_size
-	if random_spawn:
+	var spawn_rng: RandomNumberGenerator = rng
+	var spread := min_drone_spawn_distance
+	var world := get_parent()
+	var domain = world.get_domain_model() if world and world.has_method("get_domain_model") else null
+	var randomized: bool = domain != null and domain.has_source("map")
+	if randomized:
+		spawn_rng = RandomNumberGenerator.new()
+		spawn_rng.seed = hash("%d:starts" % domain.episode_seed)
+		spread = min_drone_spawn_distance + domain.draw("start_spread", 0) * 4.0
+	# Prefer validated hover points on future mover paths in the crossing curriculum.
+	if is_instance_valid(obstacle_spawner) and obstacle_spawner.has_method("encounter_spawn_candidates"):
+		for point: Vector3 in obstacle_spawner.encounter_spawn_candidates():
+			if result.size() == count:
+				return result
+			var previous_count := result.size()
+			_try_spawn_cell(grid_manager.world_to_grid(point), result, spread)
+			if result.size() > previous_count:
+				encounter_targeted_starts += 1
+	if random_spawn or randomized:
 		for _attempt in range(500):
 			if result.size() == count:
 				return result
 			var coord := Vector3i(
-				rng.randi_range(1, maxi(1, grid_size.x - 2)),
-				rng.randi_range(1, maxi(1, grid_size.y - 2)),
-				rng.randi_range(1, maxi(1, grid_size.z - 2))
+				spawn_rng.randi_range(1, maxi(1, grid_size.x - 2)),
+				spawn_rng.randi_range(1, maxi(1, grid_size.y - 2)),
+				spawn_rng.randi_range(1, maxi(1, grid_size.z - 2))
 			)
-			_try_spawn_cell(coord, result)
+			_try_spawn_cell(coord, result, spread)
 
 	var candidates: Array[Vector3i] = []
 	for x in range(grid_size.x):
 		for y in range(grid_size.y):
 			for z in range(grid_size.z):
 				candidates.append(Vector3i(x, y, z))
-	if not random_spawn:
+	if not random_spawn and not randomized:
 		var origin: Vector3i = grid_manager.world_to_grid(default_spawn_position)
 		candidates.sort_custom(func(a: Vector3i, b: Vector3i) -> bool:
 			return a.distance_squared_to(origin) < b.distance_squared_to(origin)
@@ -329,11 +494,11 @@ func _find_spawn_positions(count: int) -> Array[Vector3]:
 	for coord in candidates:
 		if result.size() == count:
 			break
-		_try_spawn_cell(coord, result)
+		_try_spawn_cell(coord, result, spread)
 
 	return result
 
-func _try_spawn_cell(coord: Vector3i, positions: Array[Vector3]) -> void:
+func _try_spawn_cell(coord: Vector3i, positions: Array[Vector3], separation: float = 0.0) -> void:
 	if not grid_manager.is_cell_strictly_free(coord):
 		return
 	var candidate: Vector3 = grid_manager.grid_to_world(coord)
@@ -350,6 +515,6 @@ func _try_spawn_cell(coord: Vector3i, positions: Array[Vector3]) -> void:
 				if body is Node3D and not body.is_queued_for_deletion() and candidate.distance_to(body.global_position) < clearance:
 					return
 	for other in positions:
-		if candidate.distance_squared_to(other) < maxf(min_drone_spawn_distance, clearance) ** 2 or candidate == other:
+		if candidate.distance_squared_to(other) < maxf(maxf(min_drone_spawn_distance, separation), clearance) ** 2 or candidate == other:
 			return
 	positions.append(candidate)

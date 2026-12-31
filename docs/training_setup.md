@@ -2,6 +2,8 @@
 
 ## Live coverage viewer
 
+For a checkpoint-free view of just the moving wildlife and its trees, use the [wildlife-only viewer](moving_wildlife.md).
+
 Switch between Boustrophedon, deterministic PPO, sampled PPO and random actions while the rendered Godot scene runs. A separate controls window provides pause and reset. Switching preserves the current scene and coverage. Reset starts the same map again. Closing the controls window ends the session. The viewer performs inference only and does not write benchmark results or train a model.
 
 ```powershell

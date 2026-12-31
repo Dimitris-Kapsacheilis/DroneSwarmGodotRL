@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('legacy', 'shadow', 'enforce')][string]$AdjacentSafety,
+    [switch]$MovingObstacles,
+    [ValidateSet('legacy', 'shadow', 'enforce', 'estimated')][string]$AdjacentSafety,
     [string]$Run,
     [string]$Checkpoint = 'best_model.zip',
     [int[]]$Seeds = @(101),
@@ -20,6 +21,7 @@ if (-not $Run) {
 }
 $render = -not $Headless
 $safetyArgs = @{}
+if ($MovingObstacles) { $safetyArgs["MovingObstacles"] = $true }
 if ($AdjacentSafety) { $safetyArgs.AdjacentSafety = $AdjacentSafety }
 & (Join-Path $PSScriptRoot 'Test-Patrol.ps1') -Run $Run -Checkpoints $Checkpoint -Seeds $Seeds `
     -Episodes $Episodes -Port $Port -GodotPath $GodotPath -Speedup $Speedup -Render:$render -Plots @safetyArgs

@@ -25,10 +25,15 @@ This is a Godot 4.3 simulation and Python reinforcement-learning project. The de
 
 ## Usage efficiency
 
+- Choose a task guide from [docs/contexts/README.md](docs/contexts/README.md) before broad exploration. Guides link relevant symbols and targeted tests.
+
+- Start with `README.md`, `docs/project_layout.md` and `docs/rl_interface.md` for current contracts. Read only the sections relevant to the task.
+- Use the short `ROADMAP.md` for priorities. Its linked archive contains the detailed milestone plans and historical evidence. Open the relevant section when needed.
+- Inspect targeted diffs and search for relevant symbols before reading large files. Keep test logs in `.godot/project_checks/` and inspect the failing log when a check fails.
+
 - Prefer single-agent execution.
 - Spawn subagents only when parallel execution provides a meaningful improvement in quality or completion time.
-- Use Luna Low for straightforward exploration and documentation.
-- Use Luna Medium for implementation.
+- Use `gpt-6-luna` with medium reasoning for subagents and swarms unless the user explicitly requests another model or effort. If unavailable, tell the user before substituting.
 - Use a maximum of two subagents by default.
 - Do not allow nested subagent delegation.
 - Give each subagent a narrow, clearly defined scope.

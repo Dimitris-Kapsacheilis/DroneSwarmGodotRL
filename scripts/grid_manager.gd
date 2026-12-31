@@ -178,6 +178,11 @@ func effective_sensor_shape() -> String:
 
 var visited_cells: Dictionary = {}
 var obstacle_cells: Dictionary = {}
+# Moving geometry is tracked separately so visits, heat and the mission
+# denominator survive an animal passing through a cell.
+var dynamic_obstacle_cells: Dictionary = {}
+var _dynamic_obstacle_registry: Dictionary = {}
+var _dynamic_voxel_bounds: Dictionary = {}
 var blocked_cells: Dictionary = {}
 var nfz_cells: Dictionary = {}
 
@@ -203,6 +208,12 @@ var _boundary_mesh_instance: MeshInstance3D = null
 # ============================================================
 # INITIALIZATION
 # ============================================================
+
+func set_extent_before_training(size: Vector3i) -> void:
+	grid_size = size
+	_total_grid_volume = size.x * size.y * size.z
+	_create_boundary_lines()
+	reset_grid()
 
 func _ready() -> void:
 	cell_size = maxf(cell_size, 0.001)
@@ -241,6 +252,10 @@ func _physics_process(delta: float) -> void:
 		sample_sensor_footprints()
 
 
+func _domain_model():
+	var world := get_parent()
+	return world.get_domain_model() if world and world.has_method("get_domain_model") else null
+
 func sample_sensor_footprints() -> void:
 	flush_patrol_time()
 	var shape := effective_sensor_shape()
@@ -274,12 +289,16 @@ func sample_sensor_footprints() -> void:
 			else Color.WHITE
 		)
 
+		var domain = _domain_model()
+		if domain != null and not domain.sensor_due(d_id):
+			continue
 		_ensure_drone_registered(d_id, d_col)
 		var heading := -drone_3d.global_basis.z.normalized()
 		var navigator := drone_3d.get_node_or_null("Navigator")
 		if navigator:
 			heading = navigator.sensor_heading
-		_mark_drone_visited_around(d_id, drone_3d.global_position, heading, shape)
+		var sensor_pos: Vector3 = domain.sensor_origin(d_id, drone_3d.global_position) if domain != null else drone_3d.global_position
+		_mark_drone_visited_around(d_id, sensor_pos, heading, shape)
 
 	_finish_discovery_sample()
 	if is_patrol():
@@ -505,6 +524,8 @@ func _mark_drone_visited_around(
 	heading: Vector3,
 	shape: String
 ) -> void:
+	var domain = _domain_model()
+	var radius: float = domain.sensor_radius(d_id, sensor_radius) if domain != null else sensor_radius
 	if shape == "cone":
 		_scan_cone(d_id, world_pos, heading)
 		return
@@ -516,7 +537,7 @@ func _mark_drone_visited_around(
 	var patrol := is_patrol()
 	var new_center := true
 	if not patrol:
-		var scan := [world_pos, shape, sensor_radius]
+		var scan := [world_pos, shape, radius, domain.tick if domain != null and domain.has_source("sensing") else -1]
 		if _last_coverage_scan.has(d_id):
 			var previous: Array = _last_coverage_scan[d_id]
 			if previous == scan:
@@ -526,10 +547,10 @@ func _mark_drone_visited_around(
 
 	# Clip the iteration bounds before scanning. Even a very small grid
 	# can have a sensor spanning thousands of cells at fine resolutions.
-	var extent := Vector3i.ONE * ceili(sensor_radius / cell_size)
+	var extent := Vector3i.ONE * ceili(radius / cell_size)
 	var first := (center_coord - extent).max(Vector3i.ZERO)
 	var last := (center_coord + extent).min(grid_size - Vector3i.ONE)
-	var range_limit := sensor_radius * (sqrt(3.0) if shape == "box" else 1.0)
+	var range_limit := radius * (sqrt(3.0) if shape == "box" else 1.0)
 	var changed := false
 	var drone_cells: Dictionary = drone_visited[d_id]
 
@@ -542,14 +563,20 @@ func _mark_drone_visited_around(
 				var offset := cell_world - world_pos
 				var distance := offset.length()
 				if shape == "box":
-					if maxf(absf(offset.x), maxf(absf(offset.y), absf(offset.z))) > sensor_radius:
+					if maxf(absf(offset.x), maxf(absf(offset.y), absf(offset.z))) > radius:
 						continue
-				elif distance > sensor_radius:
+				elif distance > radius:
 					continue
 
-				if not is_cell_strictly_free(coord) or not sensor_line_of_sight(world_pos, coord):
+				if not is_cell_strictly_free(coord):
+					if domain != null and is_obstacle_cell(coord) and sensor_line_of_sight(world_pos, coord, true):
+						_record_obstacle_return(domain, d_id, coord)
+					continue
+				if not sensor_line_of_sight(world_pos, coord):
 					continue
 
+				if domain != null and not domain.returns_cell(d_id, coord):
+					continue
 				_record_sensor_visit(coord, d_id)
 				if patrol:
 					var strength := clampf(1.0 - distance / maxf(range_limit, 0.001), 0.05, 1.0)
@@ -567,8 +594,11 @@ func _scan_cone(d_id: int, origin: Vector3, heading: Vector3) -> void:
 	var forward := heading.normalized()
 	if forward.is_zero_approx():
 		forward = Vector3.FORWARD
-	var depth := cone_length_voxels * cell_size
-	var spread := tan(deg_to_rad(cone_fov_degrees * 0.5))
+	var domain = _domain_model()
+	var scale_factor: float = domain.sensor_radius(d_id, sensor_radius) / sensor_radius if domain != null and sensor_radius > 0.0 else 1.0
+	var depth := cone_length_voxels * cell_size * scale_factor
+	var fov: float = domain.sensor_fov(d_id, cone_fov_degrees) if domain != null else cone_fov_degrees
+	var spread := tan(deg_to_rad(fov * 0.5))
 	var base := origin + forward * depth
 	var base_extent := Vector3(
 		sqrt(maxf(0.0, 1.0 - forward.x * forward.x)),
@@ -589,7 +619,15 @@ func _scan_cone(d_id: int, origin: Vector3, heading: Vector3) -> void:
 					continue
 				var radius := maxf(cell_size * 0.5, forward_distance * spread)
 				var lateral_squared := maxf(0.0, offset.length_squared() - forward_distance * forward_distance)
-				if lateral_squared > radius * radius or not is_cell_strictly_free(cell) or not sensor_line_of_sight(origin, cell):
+				if lateral_squared > radius * radius:
+					continue
+				if not is_cell_strictly_free(cell):
+					if domain != null and is_obstacle_cell(cell) and sensor_line_of_sight(origin, cell, true):
+						_record_obstacle_return(domain, d_id, cell)
+					continue
+				if not sensor_line_of_sight(origin, cell):
+					continue
+				if domain != null and not domain.returns_cell(d_id, cell):
 					continue
 				_record_sensor_visit(cell, d_id)
 				if patrol:
@@ -601,9 +639,21 @@ func _scan_cone(d_id: int, origin: Vector3, heading: Vector3) -> void:
 					drone_mesh_dirty[d_id] = true
 
 
+func _record_obstacle_return(domain, drone_id: int, cell: Vector3i) -> void:
+	if domain.active:
+		var detected: bool = domain.detects_occupied(drone_id, cell)
+		domain.stats["hazard_scan_samples"] = int(domain.stats.get("hazard_scan_samples", 0)) + 1
+		if not detected:
+			domain.stats["missed_hazard_samples"] = int(domain.stats.get("missed_hazard_samples", 0)) + 1
+	if domain.active or domain.onboard_arbitration or (get_parent() != null and get_parent().get("adjacent_safety") == "estimated"):
+		if domain.detects_occupied(drone_id, cell):
+			domain.record_occupied(drone_id, cell, self)
+		else:
+			domain.record_false_free(drone_id, cell, self)
+
 ## Trace the sensor ray through occupied voxels. No-fly zones are virtual
 ## boundaries and do not occlude light. Check all cells touched at edge ties.
-func sensor_line_of_sight(origin: Vector3, target: Vector3i) -> bool:
+func sensor_line_of_sight(origin: Vector3, target: Vector3i, allow_target_obstacle: bool = false) -> bool:
 	var cell := world_to_grid(origin)
 	if not is_within_bounds(cell) or not is_within_bounds(target):
 		return false
@@ -635,7 +685,9 @@ func sensor_line_of_sight(origin: Vector3, target: Vector3i) -> bool:
 			for axis in range(3):
 				if subset & (1 << axis):
 					touched[axis] += step[axis]
-			if obstacle_cells.has(touched) or blocked_cells.has(touched):
+			if allow_target_obstacle and touched == target:
+				continue
+			if is_obstacle_cell(touched) or blocked_cells.has(touched):
 				return false
 		for axis in range(3):
 			if axes & (1 << axis):
@@ -668,6 +720,9 @@ func reset_grid() -> void:
 	blocked_cells.clear()
 	nfz_cells.clear()
 	obstacle_registry.clear()
+	dynamic_obstacle_cells.clear()
+	_dynamic_obstacle_registry.clear()
+	_dynamic_voxel_bounds.clear()
 	_manual_obstacle_cells.clear()
 
 	var nfz_manager := get_node_or_null("../NoFlyZoneManager")
@@ -754,6 +809,79 @@ func unregister_blocked_cell(coord: Vector3i) -> void:
 # ============================================================
 # OBSTACLE REGISTRATION
 # ============================================================
+
+func update_dynamic_obstacle(body: Node3D) -> void:
+	var key := body.get_instance_id()
+	var previous: Dictionary = _dynamic_obstacle_registry.get(key, {})
+	# Rebuild only when a collider's conservative voxel bounds change.
+	var bounds := _dynamic_bounds(body)
+	if _dynamic_voxel_bounds.get(key) == bounds:
+		return
+	_dynamic_voxel_bounds[key] = bounds
+	var current := _dynamic_footprint(bounds)
+	for coord in previous:
+		if not current.has(coord):
+			var owners := int(dynamic_obstacle_cells.get(coord, 0)) - 1
+			if owners <= 0:
+				dynamic_obstacle_cells.erase(coord)
+			else:
+				dynamic_obstacle_cells[coord] = owners
+	for coord in current:
+		if not previous.has(coord):
+			dynamic_obstacle_cells[coord] = int(dynamic_obstacle_cells.get(coord, 0)) + 1
+	_dynamic_obstacle_registry[key] = current
+	var cleanup := remove_dynamic_obstacle.bind(key)
+	if not body.tree_exiting.is_connected(cleanup):
+		body.tree_exiting.connect(cleanup, CONNECT_ONE_SHOT)
+
+func _dynamic_bounds(body: Node3D) -> Array:
+	var bounds: Array = []
+	for child in body.get_children():
+		var collider := child as CollisionShape3D
+		if collider == null or collider.disabled or collider.shape == null:
+			continue
+		var size := Vector3.ZERO
+		if collider.shape is BoxShape3D:
+			size = (collider.shape as BoxShape3D).size
+		elif collider.shape is SphereShape3D:
+			size = Vector3.ONE * (collider.shape as SphereShape3D).radius * 2.0
+		elif collider.shape is CapsuleShape3D:
+			var capsule := collider.shape as CapsuleShape3D
+			size = Vector3(capsule.radius * 2.0, capsule.height, capsule.radius * 2.0)
+		else:
+			continue
+		var world_bounds := collider.global_transform * AABB(-size * 0.5, size)
+		var first := world_to_grid(world_bounds.position).max(Vector3i.ZERO)
+		var end := Vector3i((world_bounds.end / cell_size).ceil()).min(grid_size)
+		bounds.append([first, end])
+	return bounds
+
+func _dynamic_footprint(bounds: Array) -> Dictionary:
+	# Conservative world-aligned voxel bounds for supported compound shapes.
+	var cells := {}
+	for pair in bounds:
+		var first: Vector3i = pair[0]
+		var end: Vector3i = pair[1]
+		for x in range(first.x, end.x):
+			for y in range(first.y, end.y):
+				for z in range(first.z, end.z):
+					cells[Vector3i(x, y, z)] = true
+	return cells
+
+func remove_dynamic_obstacle(key: int) -> void:
+	if not _dynamic_obstacle_registry.has(key):
+		return
+	for coord in _dynamic_obstacle_registry[key]:
+		var owners := int(dynamic_obstacle_cells.get(coord, 0)) - 1
+		if owners <= 0:
+			dynamic_obstacle_cells.erase(coord)
+		else:
+			dynamic_obstacle_cells[coord] = owners
+	_dynamic_obstacle_registry.erase(key)
+	_dynamic_voxel_bounds.erase(key)
+
+func is_obstacle_cell(coord: Vector3i) -> bool:
+	return obstacle_cells.has(coord) or dynamic_obstacle_cells.has(coord)
 
 func register_obstacle(target) -> void:
 	if target == null:
@@ -899,6 +1027,7 @@ func _get_box_obstacle_cells(world_pos: Vector3, box_size: Vector3) -> Dictionar
 
 
 func _apply_obstacle_cells(cells: Dictionary) -> void:
+	_last_coverage_scan.clear()
 	for coord in cells:
 		var owners: int = obstacle_cells.get(coord, 0)
 		obstacle_cells[coord] = owners + 1
@@ -924,6 +1053,7 @@ func _erase_sensor_cell(coord: Vector3i) -> void:
 
 
 func _remove_obstacle_cells(cells: Array) -> void:
+	_last_coverage_scan.clear()
 	for coord in cells:
 		var owners: int = obstacle_cells.get(coord, 0)
 		if owners <= 1:
@@ -938,10 +1068,37 @@ func is_cell_strictly_free(coord: Vector3i, allow_nfz: bool = false) -> bool:
 		return false
 
 	return (
-		not obstacle_cells.has(coord)
+		not is_obstacle_cell(coord)
 		and not blocked_cells.has(coord)
 		and (allow_nfz or not nfz_cells.has(coord))
 	)
+
+# Experimental policy view. Bounds and published no-fly zones are known a priori.
+# Unknown occupancy is never treated as free by the safety checker.
+func policy_cell_free(coord: Vector3i, allow_nfz: bool = false, vehicle_id: int = -1) -> bool:
+	var domain = _domain_model()
+	if domain == null:
+		return false
+	if domain.onboard_arbitration:
+		return is_within_bounds(coord) and (allow_nfz or not nfz_cells.has(coord)) and domain.local_free.get(vehicle_id, {}).has(coord) and not domain.local_occupied.get(vehicle_id, {}).has(coord)
+	return is_within_bounds(coord) and (allow_nfz or not nfz_cells.has(coord)) and domain.known.has(coord) and not domain.estimated_occupied.has(coord)
+
+func policy_trace_safe(from_coord: Vector3i, to_coord: Vector3i, allow_nfz: bool = false, vehicle_id: int = -1) -> bool:
+	if not policy_cell_free(from_coord, allow_nfz, vehicle_id) or not policy_cell_free(to_coord, allow_nfz, vehicle_id):
+		return false
+	var delta := to_coord - from_coord
+	if delta.abs().x > 1 or delta.abs().y > 1 or delta.abs().z > 1:
+		return false
+	for axis in range(3):
+		if delta[axis] == 0:
+			continue
+		var step := Vector3i.ZERO
+		step[axis] = delta[axis]
+		if not policy_cell_free(from_coord + step, allow_nfz, vehicle_id):
+			return false
+		if delta.length_squared() == 3 and not policy_cell_free(to_coord - step, allow_nfz, vehicle_id):
+			return false
+	return true
 
 
 # ============================================================
@@ -949,7 +1106,10 @@ func is_cell_strictly_free(coord: Vector3i, allow_nfz: bool = false) -> bool:
 # ============================================================
 
 func trace_direct_cells(from_coord: Vector3i, to_coord: Vector3i, allow_nfz: bool = false) -> Array[Vector3i]:
-	if not is_cell_strictly_free(from_coord, allow_nfz) or not is_cell_strictly_free(to_coord, allow_nfz):
+	# A moving animal can enter the drone's current voxel. Permit departure
+	# from that voxel while retaining static and destination checks.
+	var start_free := is_within_bounds(from_coord) and not obstacle_cells.has(from_coord) and not blocked_cells.has(from_coord) and (allow_nfz or not nfz_cells.has(from_coord))
+	if not start_free or not is_cell_strictly_free(to_coord, allow_nfz):
 		return []
 	var offset := to_coord - from_coord
 	var steps := maxi(abs(offset.x), maxi(abs(offset.y), abs(offset.z)))
@@ -1003,6 +1163,14 @@ func get_adjacent_octree_center(
 # ============================================================
 
 func _record_sensor_visit(coord: Vector3i, drone_id: int) -> void:
+	var domain = _domain_model()
+	if domain != null:
+		var world := get_parent()
+		var estimated: bool = world != null and world.get("adjacent_safety") == "estimated"
+		if domain.active and visited_cells.has(coord) and not drone_visited[drone_id].has(coord):
+			domain.stats["duplicate_discoveries"] = int(domain.stats.get("duplicate_discoveries", 0)) + 1
+		if domain.active or estimated:
+			domain.record_discovery(drone_id, coord, self)
 	if _collect_discovery:
 		if not visited_cells.has(coord):
 			_scan_discoverers[coord] = [drone_id]
@@ -1040,6 +1208,14 @@ func _restore_frontier(coord: Vector3i) -> void:
 
 # Greedily assign distinct, spatially separated boundary cells to the swarm.
 # Cache once per physics frame so all agents see the same allocation.
+func _policy_frontiers() -> Array:
+	var domain = _domain_model()
+	var world := get_parent()
+	var estimated: bool = world != null and world.get("adjacent_safety") == "estimated"
+	if domain != null and (domain.active or estimated) and mission == "coverage":
+		return domain.frontiers.values()
+	return _coverage_frontiers.values()
+
 func assigned_frontier(drone_id: int) -> Vector3:
 	var frame := Engine.get_physics_frames()
 	if _assignment_frame != frame:
@@ -1048,7 +1224,14 @@ func assigned_frontier(drone_id: int) -> Vector3:
 		var positions: Dictionary = {}
 		for node in get_tree().get_nodes_in_group("drones"):
 			if is_instance_valid(node) and node is Node3D and _has_property(node, "drone_id"):
-				positions[int(node.get("drone_id"))] = (node as Node3D).global_position
+				var id := int(node.get("drone_id"))
+				var position: Vector3 = (node as Node3D).global_position
+				var domain = _domain_model()
+				if domain != null and domain.active:
+					position = domain.estimated_position(id, position)
+					if domain.has_source("communications"):
+						position = domain.peer_state(id, id, position, Vector3.ZERO).pos
+				positions[id] = position
 		var ids := positions.keys()
 		ids.sort()
 		var chosen: Array[Vector3] = []
@@ -1057,7 +1240,7 @@ func assigned_frontier(drone_id: int) -> Vector3:
 			var best_pos := Vector3.INF
 			var best_cost := INF
 			for id in ids:
-				for candidate: Vector3 in _coverage_frontiers.values():
+				for candidate: Vector3 in _policy_frontiers():
 					var separated := true
 					for prior in chosen:
 						if candidate.distance_squared_to(prior) < 9.0 * cell_size * cell_size:
@@ -1076,7 +1259,9 @@ func assigned_frontier(drone_id: int) -> Vector3:
 			_assigned_frontiers[best_id] = best_pos
 			chosen.append(best_pos)
 			ids.erase(best_id)
-	return _assigned_frontiers.get(drone_id, Vector3.INF)
+	var target: Vector3 = _assigned_frontiers.get(drone_id, Vector3.INF)
+	var domain = _domain_model()
+	return domain.frontier_assignment(drone_id, target) if domain != null else target
 
 
 func _frontier_less(a: Vector3, b: Vector3) -> bool:
@@ -1089,14 +1274,18 @@ func _frontier_less(a: Vector3, b: Vector3) -> bool:
 
 func get_frontier_centroids(
 	max_count: int,
-	observer_position: Vector3 = Vector3.ZERO
+	observer_position: Vector3 = Vector3.ZERO,
+	observer_id: int = -1
 ) -> Array[Vector3]:
 	var frontiers: Array[Vector3] = []
 	if max_count <= 0:
 		return frontiers
 
 	var distances: Array[float] = []
-	var candidates: Array = [] if is_route_mission() else (_get_patrol_frontier_candidates() if is_patrol() else _coverage_frontiers.values())
+	var candidates: Array = [] if is_route_mission() else (_get_patrol_frontier_candidates() if is_patrol() else _policy_frontiers())
+	var model = _domain_model()
+	if model != null and model.onboard_arbitration:
+		candidates = model.local_frontiers.get(observer_id, {}).values()
 	for world_pos: Vector3 in candidates:
 		var distance := world_pos.distance_squared_to(observer_position)
 		if frontiers.size() == max_count and distance >= distances[-1]:

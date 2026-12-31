@@ -1,5 +1,7 @@
 from copy import copy
 
+import json
+
 import numpy as np
 import torch
 from gymnasium import spaces
@@ -15,7 +17,7 @@ def check_episode(args):
         start = env.reset()["obs"]
         second_reset = env.reset()["obs"]
         assert env.num_envs == 3
-        assert start.shape == (3, 111) and np.isfinite(start).all()
+        assert start.shape == (3, 114) and np.isfinite(start).all()
         assert env.action_space.shape == (3,)
         assert not np.array_equal(start[:, :3], second_reset[:, :3])
 
@@ -35,7 +37,7 @@ def check_episode(args):
                 assert set(METRIC_NAMES) <= info.keys()
                 assert info["battery_depleted"] and not info["is_success"]
                 terminal = info["terminal_observation"]["obs"]
-                assert terminal.shape == (111,) and terminal[7] == 0.0
+                assert terminal.shape == (114,) and terminal[7] == 0.0
             second_reset = obs["obs"]
             terminals += 1
             if terminals == 2:
@@ -57,7 +59,7 @@ def check_patrol_time_limit(args):
     patrol.patrol_drone_gain_reward_weight = 450.0
     with open_environment(patrol) as env:
         obs = env.reset()
-        assert env.action_space.shape == (3,) and obs["obs"].shape == (3, 111)
+        assert env.action_space.shape == (3,) and obs["obs"].shape == (3, 114)
         hold = np.zeros((3, 3), dtype=np.float32)
         returns = np.zeros(env.num_envs)
         for step in range(1, patrol.max_episode_timesteps + 1):
@@ -131,7 +133,7 @@ def check_trajectory(args):
     with open_environment(trial, script) as env:
         np.testing.assert_array_equal(env.action_space.nvec, [6] * 20)
         start = env.reset()["obs"]
-        assert start.shape == (3, 440)
+        assert start.shape == (3, 443)
         assert not start[:, -80:].any()
         action = np.zeros((3, 20), dtype=np.int64)
         action[0, :3] = [0, 4, 2]  # +X, +Z, +Y
@@ -156,7 +158,7 @@ def check_trajectory(args):
             assert torch.isfinite(entropy).all()
         # Each peer sees the actual turn, including the just-reached point, in distance order.
         for observer in (1, 2):
-            plans = obs[observer, 95:335].reshape(3, 20, 4)
+            plans = obs[observer, 98:338].reshape(3, 20, 4)
             expected = obs[0, :3] - obs[observer, :3]
             peer = next(plan for plan in plans if np.allclose(plan[0, :3], expected, atol=1e-6))
             np.testing.assert_array_equal(peer[:, 3], [0.5, 1, 1] + [-1] * 17)
@@ -186,7 +188,7 @@ def check_local_step(args):
     script = ("--script", "res://training/tests/short_episode.gd")
     with open_environment(local, script + ("--local-step-fixture",)) as env:
         obs = env.reset()["obs"]
-        assert obs.shape == (3, 111) and env.action_space.shape == (3,)
+        assert obs.shape == (3, 114) and env.action_space.shape == (3,)
         assert obs[0, 0] < 1 / 30 and obs[0, -7] == 0
         np.testing.assert_array_equal(obs[0, -3:], [0, 0, -1])
         hold = np.zeros((3, 3), dtype=np.float32)
@@ -234,8 +236,8 @@ def check_discrete_step(args):
         assert isinstance(env.action_space, spaces.MultiDiscrete)
         np.testing.assert_array_equal(env.action_space.nvec, [7])
         obs = env.reset()["obs"]
-        assert obs.shape == (3, 111)
-        np.testing.assert_array_equal(obs[0, 74:76], [1, -1])
+        assert obs.shape == (3, 114)
+        np.testing.assert_array_equal(obs[0, 77:79], [1, -1])
         hold = np.full((3, 1), 6, dtype=np.int64)
         action = hold.copy()
         action[0, 0] = 1  # -X is out of bounds.
@@ -265,7 +267,7 @@ def check_bounded_routes(args):
     with open_environment(route, script) as env:
         np.testing.assert_array_equal(env.action_space.nvec, [19])
         start = env.reset()["obs"]
-        assert start.shape == (3, 339) and start[0, 0] < 1 / 30
+        assert start.shape == (3, 342) and start[0, 0] < 1 / 30
         hold = np.full((3, 1), 6, dtype=np.int64)
         turn = hold.copy()
         turn[0, 0] = 1  # -X reflects inward from this boundary spawn.
@@ -288,7 +290,7 @@ def check_adjacent26(args):
     with open_environment(adjacent, script) as env:
         np.testing.assert_array_equal(env.action_space.nvec, [27])
         start = env.reset()["obs"]
-        assert start.shape == (3, 138) and np.isfinite(start).all()
+        assert start.shape == (3, 141) and np.isfinite(start).all()
         assert start[0, -27] == 1 and start[0, -26] == 0 and start[0, -21] == 1
         hold = np.full((3, 1), 6, dtype=np.int64)
         action = hold.copy()
@@ -352,13 +354,139 @@ def check_bumper_success(args):
         assert rewards[0] < 0 and rewards[1] < 0 and rewards[2] > rewards[0]
         assert infos[0]["collision_event"]["physics_frame"] > 0
         assert set(infos[0]["collision_event"]["pair_ids"]) == {0, 1}
-        assert all(info["terminal_observation"]["obs"].shape == (138,) for info in infos)
+        assert all(info["terminal_observation"]["obs"].shape == (141,) for info in infos)
         assert not np.array_equal(obs["obs"][0, :3], obs["obs"][1, :3])
         saved_event = dict(infos[0]["collision_event"])
         _, _, next_dones, next_infos = env.step(np.full((3, 1), 6, dtype=np.int64))
         assert not next_dones.any(), "collision leaked into the next reset episode"
         assert infos[0]["collision_event"] == saved_event
         assert all(not info.get("hit_teammate", False) for info in next_infos)
+
+
+def check_reserve_abort(args):
+    trial = copy(args)
+    trial.action_mode = "adjacent26"
+    trial.scenario = "open"
+    trial.mission = "coverage"
+    trial.max_episode_timesteps = 20
+    trial.battery_seconds = 0.2
+    trial.battery_reserve_abort_threshold = 0.9
+    with open_environment(trial) as env:
+        env.reset()
+        for _ in range(20):
+            _, _, dones, infos = env.step(np.full((3, 1), 6, dtype=np.int64))
+            if dones.all():
+                assert all(info["battery_reserve_abort"] for info in infos)
+                assert all(not info["battery_depleted"] and not info["is_success"] for info in infos)
+                assert "Reserve Abort" in infos[0]["termination_reason"]
+                return
+        raise AssertionError("Expected a reserve abort before depletion")
+
+
+def check_reserve_return(args, mode="return"):
+    trial = copy(args)
+    trial.action_mode = "adjacent26"
+    trial.adjacent_safety = "enforce"
+    trial.macro_actions = True
+    trial.scenario = "open"
+    trial.mission = "coverage"
+    trial.max_episode_timesteps = 300 if mode == "land" else 30
+    trial.battery_seconds = 10
+    trial.battery_reserve_abort_threshold = 0.99
+    trial.battery_reserve_mode = mode
+    with open_environment(trial) as env:
+        assert env.venv.get_run_settings()[0]["battery_reserve_mode"] == mode
+        env.reset()
+        for _ in range(trial.max_episode_timesteps):
+            _, _, dones, infos = env.step(np.full((3, 1), 6, dtype=np.int64))
+            if dones.all():
+                expected = "Recovery Landed" if mode == "land" else "Recovery Completed"
+                assert infos[0]["termination_reason"] == expected, infos[0]["termination_reason"]
+                assert not infos[0]["is_success"] and not infos[0]["battery_depleted"]
+                return
+        raise AssertionError("Expected return completion before depletion")
+
+
+def check_domain_randomization(args):
+    trial = copy(args)
+    trial.action_mode = "adjacent26"
+    trial.adjacent_safety = "enforce"
+    trial.macro_actions = True
+    trial.coordinated_frontiers = True
+    trial.mission = "coverage"
+    trial.scenario = "forest"
+    trial.max_episode_timesteps = 8
+    trial.battery_seconds = 1000
+    trial.domain_clean_fraction = 0.0
+
+    def run(enabled):
+        trial.domain_randomization = enabled
+        with open_environment(trial) as env:
+            settings = env.venv.get_run_settings()[0]
+            assert settings["domain_randomization"] is enabled
+            obs = env.reset()["obs"]
+            assert np.isfinite(obs).all()
+            assert np.isin(obs[:, -27:], [0.0, 1.0]).all()
+            initial = obs.copy()
+            for _ in range(8):
+                actions = np.full((env.num_envs, 1), 6, dtype=np.int64)
+                obs, rewards, dones, infos = env.step(actions)
+                assert np.isfinite(obs["obs"]).all() and np.isfinite(rewards).all()
+            assert dones.all()
+            info = infos[0]
+            record = json.loads(info["domain_episode_record"]) if enabled else {}
+            assert bool(record) is enabled
+            assert 0.0 <= info["estimated_coverage_pct"] <= 100.0
+            assert 0.0 <= info["battery_min_ratio"] <= 1.0
+            return initial, record, info["layout_hash"], info["start_state_hash"]
+
+    run(False)
+    first, record, layout, starts = run(True)
+    again, other_record, other_layout, other_starts = run(True)
+    np.testing.assert_array_equal(first, again)
+    assert record == other_record and layout == other_layout and starts == other_starts
+    trial.adjacent_safety = "estimated"
+    trial.max_episode_timesteps = 20
+    with open_environment(trial) as env:
+        assert env.venv.get_run_settings()[0]["adjacent_geometry_version"] == "adjacent_estimated_boxes_v1"
+        env.reset()
+        for _ in range(trial.max_episode_timesteps):
+            _, _, dones, infos = env.step(np.full((3, 1), 6, dtype=np.int64))
+            if dones.all():
+                assert infos[0]["timed_command_deliveries"] > 0
+                break
+        else:
+            raise AssertionError("Estimated-safety trial did not terminate")
+
+
+def check_randomized_motion_commands(args):
+    trial = copy(args)
+    trial.action_mode = "adjacent26"
+    trial.adjacent_safety = "enforce"
+    trial.macro_actions = True
+    trial.mission = "coverage"
+    trial.scenario = "open"
+    trial.domain_randomization = True
+    trial.domain_clean_fraction = 0.0
+    trial.max_episode_timesteps = 24
+    trial.battery_seconds = 1000
+    with open_environment(trial) as env:
+        obs = env.reset()["obs"]
+        for _ in range(trial.max_episode_timesteps):
+            masks = obs[:, -27:]
+            actions = np.array([
+                [next((i for i in range(27) if i != 6 and mask[i] > 0.5), 6)]
+                for mask in masks
+            ], dtype=np.int64)
+            result, rewards, dones, infos = env.step(actions)
+            obs = result["obs"]
+            assert np.isfinite(obs).all() and np.isfinite(rewards).all()
+            if dones.all():
+                assert sum(info["started_moves"] for info in infos) > 0
+                assert sum(info["timed_command_ack_counts"]["queued"] for info in infos) > 0
+                return
+        raise AssertionError("Randomized motion command trial did not terminate")
+
 
 
 if __name__ == "__main__":
@@ -379,4 +507,9 @@ if __name__ == "__main__":
     check_adjacent26(args)
     check_collision_reset(args)
     check_bumper_success(args)
+    check_domain_randomization(args)
+    check_randomized_motion_commands(args)
+    check_reserve_abort(args)
+    check_reserve_return(args)
+    check_reserve_return(args, "land")
     print("Passed seeded resets, heat and motion feedback, continuous/discrete moves, rolling trajectories, bounded routes, shared failure, and time limits.")

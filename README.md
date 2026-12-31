@@ -18,6 +18,10 @@ The default [trajectory policy](docs/rl_interface.md#rolling-trajectories) predi
 
 For a single choice among the 26 neighboring voxels and hold, train with `--action_mode adjacent26`. See the [RL interface](docs/rl_interface.md#action-modes) for the action indices and availability checks.
 
+## Moving wildlife
+
+Enable low-poly birds, tree-climbing squirrels and ground-moving deer with `--moving-obstacles` after Godot's `--` separator. Add `--map=forest` to use the forest map. In the editor, enable **Moving Wildlife → Moving Wildlife** on the Obstacles node and adjust species counts. Training and evaluation launchers accept `-MovingObstacles`. See [moving wildlife](docs/moving_wildlife.md) for behavior and limitations.
+
 ## Swarm Sandbox
 
 Open `scenes/sandbox.tscn` in Godot and press **F6**, or launch it from the project directory:
@@ -78,3 +82,9 @@ Forest coverage training and evaluation accept `-AdjacentSafety legacy|shadow|en
 
 
 The enforced adjacent26 contact check uses synchronized bumper geometry before terminal capture. See [the RL interface](docs/rl_interface.md#teammate-contact-and-callback-timing) for callback handling and checkpoint compatibility.
+
+## Domain randomization
+
+Forest training supports opt-in domain randomization with configurable clean episodes. See the [training guide and limitations](docs/domain_randomization.md).
+
+See [domain sensitivity](docs/domain_sensitivity.md) for paired sweeps, [exploratory results](docs/domain_sensitivity_results.md) for the two-checkpoint comparison, [age observations](docs/age_comparison.md) for the input comparison and [empirical fitting](docs/empirical_profile_fitting.md) for measured parameter traces.
